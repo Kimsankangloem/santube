@@ -7,6 +7,8 @@ const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
 
 interface YTPlayerInstance {
   playVideo: () => void;
+  pauseVideo: () => void;
+  getCurrentTime: () => number;
   mute: () => void;
   unMute: () => void;
   isMuted: () => boolean;
@@ -94,9 +96,12 @@ export function WatchPlayer({
   const [autoplay, setAutoplay] = useState(true);
   const [autoMuted, setAutoMuted] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+  const [inAppPip, setInAppPip] = useState(false);
+  const [inExternalPip, setInExternalPip] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
+  const pipWindowRef = useRef<Window | null>(null);
   const autoplayRef = useRef(autoplay);
   const nextVideoIdRef = useRef(nextVideoId);
   const titleRef = useRef(title);
@@ -114,7 +119,6 @@ export function WatchPlayer({
     titleRef.current = title;
   }, [title]);
 
-  // Load saved Autoplay (next video) preference after mount
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
@@ -126,7 +130,21 @@ export function WatchPlayer({
     }
   }, []);
 
-  // Mount iframe immediately with autoplay=1, then attach YouTube IFrame API
+  // Close any open floating PiP window when changing videos or unmounting
+  useEffect(() => {
+    return () => {
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        try {
+          pipWindowRef.current.close();
+        } catch {
+          // Ignore
+        }
+      }
+      pipWindowRef.current = null;
+      setInExternalPip(false);
+    };
+  }, [videoId]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -186,7 +204,6 @@ export function WatchPlayer({
                 // Ignore if player is still settling
               }
 
-              // If browser policy blocks unmuted autoplay, mute and play immediately
               clearFallbackTimer();
               fallbackTimerRef.current = window.setTimeout(() => {
                 if (cancelled || hasStarted || !playerRef.current) return;
@@ -205,7 +222,6 @@ export function WatchPlayer({
             onStateChange: (event) => {
               if (cancelled) return;
 
-              // 1 = PLAYING
               if (event.data === 1) {
                 hasStarted = true;
                 clearFallbackTimer();
@@ -218,7 +234,6 @@ export function WatchPlayer({
                 }
               }
 
-              // 0 = ENDED -> advance only when Autoplay is ON
               if (
                 event.data === 0 &&
                 autoplayRef.current &&
@@ -251,7 +266,6 @@ export function WatchPlayer({
     };
   }, [videoId]);
 
-  // Handle Up next countdown navigation
   useEffect(() => {
     if (countdown === null) return;
     if (!autoplay || !nextVideoId) {
@@ -288,7 +302,7 @@ export function WatchPlayer({
       playerRef.current?.setVolume(100);
       playerRef.current?.playVideo();
     } catch {
-      // Ignore if player isn't ready
+      // Ignore
     }
     setAutoMuted(false);
   }
@@ -299,10 +313,106 @@ export function WatchPlayer({
     router.push(`/watch?v=${nextVideoId}`);
   }
 
+  function closeExternalPip() {
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      try {
+        pipWindowRef.current.close();
+      } catch {
+        // Ignore
+      }
+    }
+    pipWindowRef.current = null;
+    setInExternalPip(false);
+  }
+
+  async function togglePictureInPicture() {
+    // Close active PiP if already open
+    if (inExternalPip) {
+      closeExternalPip();
+      return;
+    }
+    if (inAppPip) {
+      setInAppPip(false);
+      return;
+    }
+
+    // 1. Try true always-on-top OS floating window (Chrome / Edge / Brave desktop)
+    const docPip = (
+      window as unknown as {
+        documentPictureInPicture?: {
+          requestWindow: (opts?: {
+            width?: number;
+            height?: number;
+          }) => Promise<Window>;
+        };
+      }
+    ).documentPictureInPicture;
+
+    if (docPip?.requestWindow) {
+      try {
+        let startSec = 0;
+        try {
+          startSec = Math.floor(playerRef.current?.getCurrentTime?.() || 0);
+          playerRef.current?.pauseVideo?.();
+        } catch {
+          // Ignore if player isn't ready
+        }
+
+        const pipWin = await docPip.requestWindow({
+          width: 480,
+          height: 270,
+        });
+        pipWindowRef.current = pipWin;
+        pipWin.document.title = titleRef.current || "SanTube PiP";
+        pipWin.document.documentElement.style.height = "100%";
+        pipWin.document.body.style.margin = "0";
+        pipWin.document.body.style.padding = "0";
+        pipWin.document.body.style.height = "100%";
+        pipWin.document.body.style.background = "#000";
+        pipWin.document.body.style.overflow = "hidden";
+
+        const pipParams = new URLSearchParams({
+          autoplay: "1",
+          playsinline: "1",
+          rel: "0",
+        });
+        if (startSec > 0) pipParams.set("start", String(startSec));
+
+        const pipIframe = pipWin.document.createElement("iframe");
+        pipIframe.src = `https://www.youtube.com/embed/${videoId}?${pipParams.toString()}`;
+        pipIframe.title = titleRef.current || "SanTube PiP";
+        pipIframe.allow =
+          "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+        pipIframe.referrerPolicy = "strict-origin-when-cross-origin";
+        pipIframe.allowFullscreen = true;
+        pipIframe.style.width = "100%";
+        pipIframe.style.height = "100%";
+        pipIframe.style.border = "0";
+        pipIframe.style.display = "block";
+        pipWin.document.body.appendChild(pipIframe);
+
+        setInExternalPip(true);
+
+        pipWin.addEventListener("pagehide", () => {
+          pipWindowRef.current = null;
+          setInExternalPip(false);
+        });
+        return;
+      } catch {
+        // Fall through to in-app floating mini-player
+      }
+    }
+
+    // 2. Fallback: seamless in-app floating mini-player (Safari, mobile, Firefox)
+    setInAppPip(true);
+  }
+
+  const pipActive = inExternalPip || inAppPip;
+
   return (
     <div className="space-y-2.5">
       <div className="relative">
-        {thumbnailUrl && (
+        {thumbnailUrl && !inAppPip && (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute -inset-4 hidden rounded-3xl opacity-25 blur-3xl sm:block"
@@ -315,42 +425,85 @@ export function WatchPlayer({
         )}
 
         <div className="relative aspect-video w-full overflow-hidden bg-black sm:rounded-xl">
-          <div ref={containerRef} className="h-full w-full" />
-
-          {autoMuted && (
-            <button
-              type="button"
-              onClick={handleUnmute}
-              className="absolute left-3 top-3 z-10 rounded-full bg-black/80 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur transition hover:bg-black"
-            >
-              Tap to unmute
-            </button>
-          )}
-
-          {countdown !== null && nextVideoId && (
-            <div className="absolute bottom-4 right-4 z-10 max-w-xs space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5 text-white shadow-xl backdrop-blur">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
-                Up next in {countdown}s
-              </p>
-              <p className="line-clamp-2 text-sm font-semibold">
-                {nextVideoTitle || "Next video"}
-              </p>
-              <div className="flex items-center gap-2 pt-1">
+          {/* Keep the player frame at a stable position so toggling mini-player never reloads it */}
+          <div
+            className={
+              inAppPip
+                ? "fixed bottom-4 right-4 z-50 w-72 overflow-hidden rounded-xl border border-zinc-700 bg-black shadow-2xl sm:w-96"
+                : "relative h-full w-full"
+            }
+          >
+            {inAppPip && (
+              <div className="flex items-center justify-between bg-zinc-900 px-3 py-1.5 text-[11px] text-zinc-200">
+                <span className="truncate pr-2 font-medium">{title}</span>
                 <button
                   type="button"
-                  onClick={playNextNow}
-                  className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black transition hover:bg-zinc-200"
+                  onClick={() => setInAppPip(false)}
+                  className="shrink-0 rounded bg-zinc-800 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-zinc-700"
                 >
-                  Play now
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCountdown(null)}
-                  className="rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
-                >
-                  Cancel
+                  Restore
                 </button>
               </div>
+            )}
+
+            <div className={inAppPip ? "relative aspect-video w-full" : "relative h-full w-full"}>
+              <div ref={containerRef} className="h-full w-full" />
+
+              {autoMuted && !inExternalPip && (
+                <button
+                  type="button"
+                  onClick={handleUnmute}
+                  className="absolute left-3 top-3 z-10 rounded-full bg-black/80 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur transition hover:bg-black"
+                >
+                  Tap to unmute
+                </button>
+              )}
+
+              {countdown !== null && nextVideoId && !inExternalPip && (
+                <div className="absolute bottom-4 right-4 z-10 max-w-xs space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5 text-white shadow-xl backdrop-blur">
+                  <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+                    Up next in {countdown}s
+                  </p>
+                  <p className="line-clamp-2 text-sm font-semibold">
+                    {nextVideoTitle || "Next video"}
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={playNextNow}
+                      className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black transition hover:bg-zinc-200"
+                    >
+                      Play now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCountdown(null)}
+                      className="rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {pipActive && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-zinc-950/95 p-4 text-center">
+              <p className="text-sm font-medium text-zinc-200">
+                {inExternalPip
+                  ? "Playing in Picture-in-Picture window"
+                  : "Playing in floating mini-player"}
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  inExternalPip ? closeExternalPip() : setInAppPip(false)
+                }
+                className="rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-black transition hover:bg-zinc-200"
+              >
+                Return to player
+              </button>
             </div>
           )}
         </div>
@@ -367,29 +520,43 @@ export function WatchPlayer({
           </span>
         )}
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoplay}
-          onClick={toggleAutoplay}
-          className="flex items-center gap-2 rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
-        >
-          <span>Autoplay</span>
-          <span
-            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-              autoplay ? "bg-[#ff0000]" : "bg-zinc-600"
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={togglePictureInPicture}
+            className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+              pipActive
+                ? "bg-white text-black hover:bg-zinc-200"
+                : "bg-[#272727] text-[#f1f1f1] hover:bg-[#3f3f3f]"
             }`}
           >
+            <span>{pipActive ? "Exit PiP" : "Picture-in-Picture"}</span>
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoplay}
+            onClick={toggleAutoplay}
+            className="flex items-center gap-2 rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
+          >
+            <span>Autoplay</span>
             <span
-              className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                autoplay ? "translate-x-3.5" : "translate-x-0.5"
+              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                autoplay ? "bg-[#ff0000]" : "bg-zinc-600"
               }`}
-            />
-          </span>
-          <span className={autoplay ? "text-white" : "text-zinc-400"}>
-            {autoplay ? "On" : "Off"}
-          </span>
-        </button>
+            >
+              <span
+                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                  autoplay ? "translate-x-3.5" : "translate-x-0.5"
+                }`}
+              />
+            </span>
+            <span className={autoplay ? "text-white" : "text-zinc-400"}>
+              {autoplay ? "On" : "Off"}
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   );
