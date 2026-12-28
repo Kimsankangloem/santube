@@ -25,6 +25,14 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className="dark bg-[#0f0f0f]">
+      <head>
+        <link rel="preconnect" href="https://www.youtube.com" />
+        <link rel="preconnect" href="https://i.ytimg.com" />
+        <link rel="preconnect" href="https://yt3.ggpht.com" />
+        <link rel="preconnect" href="https://s.ytimg.com" />
+        <link rel="dns-prefetch" href="https://www.youtube.com" />
+        <link rel="dns-prefetch" href="https://i.ytimg.com" />
+      </head>
       <body className="relative min-h-screen bg-[#0f0f0f] pb-[calc(4.5rem+env(safe-area-inset-bottom))] text-[#f1f1f1] antialiased md:pb-8">
         <MiniPlayerProvider>
           <Suspense
