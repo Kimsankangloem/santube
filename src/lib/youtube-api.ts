@@ -2,7 +2,7 @@ import type { YouTubeChannel, YouTubeVideo } from "./youtube";
 
 const YT_API_BASE = "https://www.googleapis.com/youtube/v3";
 
-// Small in-memory cache to protect your 100/day search.list quota on repeated queries
+// Small in-memory cache to protect your daily search.list quota on repeated queries
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const responseCache = new Map<string, { expiresAt: number; data: unknown }>();
 
@@ -107,7 +107,10 @@ function mapApiVideo(
   const channelId = snippet.channelId || "";
   const isLive =
     snippet.liveBroadcastContent === "live" ||
-    Boolean(item.liveStreamingDetails?.actualStartTime && !item.liveStreamingDetails?.actualEndTime);
+    Boolean(
+      item.liveStreamingDetails?.actualStartTime &&
+        !item.liveStreamingDetails?.actualEndTime
+    );
 
   return {
     id,
@@ -154,7 +157,7 @@ function mapApiChannel(item: any): {
 
 async function fetchChannelAvatarMap(
   channelIds: string[]
-): Promise<Map<string, string>> {
+): Promise> {
   const unique = Array.from(new Set(channelIds.filter(Boolean))).slice(0, 50);
   const map = new Map<string, string>();
   if (unique.length === 0) return map;
@@ -227,7 +230,29 @@ async function fetchPlaylistVideos(
   return hydrateVideosByIds(ids, false);
 }
 
-const HOME_REGIONS = ["US", "GB", "CA", "AU", "SG", "JP", "KR", "DE", "IN"];
+const HOME_REGIONS = [
+  "US",
+  "GB",
+  "CA",
+  "AU",
+  "SG",
+  "JP",
+  "KR",
+  "DE",
+  "IN",
+  "FR",
+  "BR",
+  "MX",
+  "PH",
+  "TH",
+  "VN",
+  "ID",
+  "MY",
+  "ES",
+  "IT",
+  "TW",
+  "HK",
+];
 
 function shuffle<T>(arr: T[]): T[] {
   const copy = [...arr];
@@ -249,7 +274,7 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
       part: "snippet,contentDetails,statistics,status",
       chart: "mostPopular",
       regionCode,
-      maxResults: "20",
+      maxResults: "50",
     };
     if (category && category !== "0") {
       params.videoCategoryId = category;
@@ -271,7 +296,7 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
       part: "snippet,contentDetails,statistics,status",
       chart: "mostPopular",
       regionCode: "US",
-      maxResults: "24",
+      maxResults: "50",
     });
     rawItems.push(...(fallback.items || []));
   }
@@ -297,42 +322,50 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
     videos.push(mapped);
   }
 
-  return shuffle(videos).slice(0, 24);
+  return shuffle(videos).slice(0, 36);
 }
 
 /**
- * Search via official YouTube Data API v3.
- * Uses only ONE search.list call (cached for 5 minutes) + cheap channels/playlistItems/videos calls.
+ * Paginated Search via official YouTube Data API v3.
+ * Fetches up to 50 videos per page (up to ~500 total via nextPageToken).
  */
 export async function fetchApiSearch(
   query: string,
-  order: "relevance" | "date" | "viewCount"
+  order: "relevance" | "date" | "viewCount",
+  pageToken = ""
 ): Promise<{
   channel: YouTubeChannel | null;
   channelVideos: YouTubeVideo[];
   videos: YouTubeVideo[];
+  nextPageToken: string | null;
 }> {
-  const cacheKey = `search:${query.toLowerCase()}:${order}`;
+  const cacheKey = `search:${query.toLowerCase()}:${order}:${pageToken}`;
   const cached = getCached<{
     channel: YouTubeChannel | null;
     channelVideos: YouTubeVideo[];
     videos: YouTubeVideo[];
+    nextPageToken: string | null;
   }>(cacheKey);
   if (cached) return cached;
 
-  const searchData = await ytFetch<any>("search", {
+  const isFirstPage = !pageToken;
+  const searchParams: Record<string, string> = {
     part: "snippet",
     q: query,
-    type: "video,channel",
+    type: isFirstPage ? "video,channel" : "video",
     order,
     safeSearch: "strict",
-    maxResults: "25",
-  });
+    maxResults: "50",
+  };
+  if (pageToken) {
+    searchParams.pageToken = pageToken;
+  }
 
+  const searchData = await ytFetch<any>("search", searchParams);
   const items: any[] = Array.isArray(searchData.items) ? searchData.items : [];
-  const firstChannelItem = items.find(
-    (i) => i?.id?.kind === "youtube#channel" && i?.id?.channelId
-  );
+  const firstChannelItem = isFirstPage
+    ? items.find((i) => i?.id?.kind === "youtube#channel" && i?.id?.channelId)
+    : null;
   const videoIds: string[] = items
     .filter((i) => i?.id?.kind === "youtube#video" && i?.id?.videoId)
     .map((i) => i.id.videoId);
@@ -352,10 +385,17 @@ export async function fetchApiSearch(
     channelVideos = channelResult.videos.slice(0, 12);
   }
 
+  const nextPageToken: string | null =
+    typeof searchData.nextPageToken === "string" &&
+    searchData.nextPageToken.length > 0
+      ? searchData.nextPageToken
+      : null;
+
   const output = {
     channel,
     channelVideos,
     videos: hydratedVideos,
+    nextPageToken,
   };
   setCached(cacheKey, output);
   return output;
@@ -438,8 +478,8 @@ export async function fetchApiWatch(videoId: string): Promise<{
       const parsed = mapApiChannel(chData.items?.[0]);
       if (parsed) {
         channel = parsed.channel;
-        const uploads = await fetchPlaylistVideos(parsed.uploadsPlaylistId, 13);
-        related = uploads.filter((v) => v.id !== videoId).slice(0, 12);
+        const uploads = await fetchPlaylistVideos(parsed.uploadsPlaylistId, 21);
+        related = uploads.filter((v) => v.id !== videoId).slice(0, 20);
       }
     } catch {
       // Optional channel + related sidebar
