@@ -8,6 +8,7 @@ const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
 interface YTPlayerInstance {
   playVideo: () => void;
   pauseVideo: () => void;
+  seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime: () => number;
   mute: () => void;
   unMute: () => void;
@@ -34,10 +35,21 @@ interface YTNamespace {
   ) => YTPlayerInstance;
 }
 
+interface DocPipOptions {
+  width?: number;
+  height?: number;
+}
+
+interface DocPipApi {
+  window?: Window | null;
+  requestWindow: (opts?: DocPipOptions) => Promise<Window>;
+}
+
 declare global {
   interface Window {
     YT?: YTNamespace;
     onYouTubeIframeAPIReady?: () => void;
+    documentPictureInPicture?: DocPipApi;
   }
 }
 
@@ -102,6 +114,8 @@ export function WatchPlayer({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
+  const pipStartSecRef = useRef(0);
+  const pipOpenedAtRef = useRef(0);
   const autoplayRef = useRef(autoplay);
   const nextVideoIdRef = useRef(nextVideoId);
   const titleRef = useRef(title);
@@ -133,15 +147,18 @@ export function WatchPlayer({
   // Close any open floating PiP window when changing videos or unmounting
   useEffect(() => {
     return () => {
-      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      const win = pipWindowRef.current;
+      pipWindowRef.current = null;
+      pipOpenedAtRef.current = 0;
+      if (win && !win.closed) {
         try {
-          pipWindowRef.current.close();
+          win.close();
         } catch {
           // Ignore
         }
       }
-      pipWindowRef.current = null;
       setInExternalPip(false);
+      setInAppPip(false);
     };
   }, [videoId]);
 
@@ -313,20 +330,41 @@ export function WatchPlayer({
     router.push(`/watch?v=${nextVideoId}`);
   }
 
-  function closeExternalPip() {
-    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+  function resumeMainFromPip() {
+    const elapsedSec =
+      pipOpenedAtRef.current > 0
+        ? Math.floor((Date.now() - pipOpenedAtRef.current) / 1000)
+        : 0;
+    const resumeSec = pipStartSecRef.current + Math.max(0, elapsedSec);
+    pipOpenedAtRef.current = 0;
+
+    if (playerRef.current) {
       try {
-        pipWindowRef.current.close();
+        if (resumeSec > 0 && typeof playerRef.current.seekTo === "function") {
+          playerRef.current.seekTo(resumeSec, true);
+        }
+        playerRef.current.playVideo();
       } catch {
         // Ignore
       }
     }
+  }
+
+  function closeExternalPip() {
+    const win = pipWindowRef.current;
     pipWindowRef.current = null;
+    if (win && !win.closed) {
+      try {
+        win.close();
+      } catch {
+        // Ignore
+      }
+    }
     setInExternalPip(false);
+    resumeMainFromPip();
   }
 
   async function togglePictureInPicture() {
-    // Close active PiP if already open
     if (inExternalPip) {
       closeExternalPip();
       return;
@@ -337,19 +375,13 @@ export function WatchPlayer({
     }
 
     // 1. Try true always-on-top OS floating window (Chrome / Edge / Brave desktop)
-    const docPip = (
-      window as unknown as {
-        documentPictureInPicture?: {
-          requestWindow: (opts?: {
-            width?: number;
-            height?: number;
-          }) => Promise<Window>;
-        };
-      }
-    ).documentPictureInPicture;
-
-    if (docPip?.requestWindow) {
+    const docPip = window.documentPictureInPicture;
+    if (docPip && typeof docPip.requestWindow === "function") {
       try {
+        if (docPip.window && !docPip.window.closed) {
+          docPip.window.close();
+        }
+
         let startSec = 0;
         try {
           startSec = Math.floor(playerRef.current?.getCurrentTime?.() || 0);
@@ -363,6 +395,9 @@ export function WatchPlayer({
           height: 270,
         });
         pipWindowRef.current = pipWin;
+        pipStartSecRef.current = startSec;
+        pipOpenedAtRef.current = Date.now();
+
         pipWin.document.title = titleRef.current || "SanTube PiP";
         pipWin.document.documentElement.style.height = "100%";
         pipWin.document.body.style.margin = "0";
@@ -375,6 +410,7 @@ export function WatchPlayer({
           autoplay: "1",
           playsinline: "1",
           rel: "0",
+          origin: window.location.origin,
         });
         if (startSec > 0) pipParams.set("start", String(startSec));
 
@@ -382,7 +418,7 @@ export function WatchPlayer({
         pipIframe.src = `https://www.youtube.com/embed/${videoId}?${pipParams.toString()}`;
         pipIframe.title = titleRef.current || "SanTube PiP";
         pipIframe.allow =
-          "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+          "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share";
         pipIframe.referrerPolicy = "strict-origin-when-cross-origin";
         pipIframe.allowFullscreen = true;
         pipIframe.style.width = "100%";
@@ -393,10 +429,16 @@ export function WatchPlayer({
 
         setInExternalPip(true);
 
-        pipWin.addEventListener("pagehide", () => {
-          pipWindowRef.current = null;
-          setInExternalPip(false);
-        });
+        pipWin.addEventListener(
+          "pagehide",
+          () => {
+            if (!pipWindowRef.current) return;
+            pipWindowRef.current = null;
+            setInExternalPip(false);
+            resumeMainFromPip();
+          },
+          { once: true }
+        );
         return;
       } catch {
         // Fall through to in-app floating mini-player
@@ -424,8 +466,14 @@ export function WatchPlayer({
           />
         )}
 
-        <div className="relative aspect-video w-full overflow-hidden bg-black sm:rounded-xl">
-          {/* Keep the player frame at a stable position so toggling mini-player never reloads it */}
+        <div
+          className={
+            inAppPip
+              ? "relative aspect-video w-full bg-black sm:rounded-xl"
+              : "relative aspect-video w-full overflow-hidden bg-black sm:rounded-xl"
+          }
+        >
+          {/* Keep player container at stable tree position so toggling mini-player never reloads iframe */}
           <div
             className={
               inAppPip
@@ -439,6 +487,8 @@ export function WatchPlayer({
                 <button
                   type="button"
                   onClick={() => setInAppPip(false)}
+                  aria-label="Restore player"
+                  title="Restore player"
                   className="shrink-0 rounded bg-zinc-800 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-zinc-700"
                 >
                   Restore
@@ -489,7 +539,7 @@ export function WatchPlayer({
           </div>
 
           {pipActive && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-zinc-950/95 p-4 text-center">
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 overflow-hidden bg-zinc-950/95 p-4 text-center sm:rounded-xl">
               <p className="text-sm font-medium text-zinc-200">
                 {inExternalPip
                   ? "Playing in Picture-in-Picture window"
@@ -524,13 +574,61 @@ export function WatchPlayer({
           <button
             type="button"
             onClick={togglePictureInPicture}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+            aria-label={pipActive ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+            title={pipActive ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition ${
               pipActive
                 ? "bg-white text-black hover:bg-zinc-200"
                 : "bg-[#272727] text-[#f1f1f1] hover:bg-[#3f3f3f]"
             }`}
           >
-            <span>{pipActive ? "Exit PiP" : "Picture-in-Picture"}</span>
+            {pipActive ? (
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <path d="M12 12L8 8m0 0v3m0-3h3" />
+                <rect
+                  x="13"
+                  y="13"
+                  width="6"
+                  height="4"
+                  rx="0.8"
+                  fill="currentColor"
+                  stroke="none"
+                  opacity="0.35"
+                />
+              </svg>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <rect
+                  x="12"
+                  y="12"
+                  width="7"
+                  height="5"
+                  rx="1"
+                  fill="currentColor"
+                  stroke="none"
+                />
+              </svg>
+            )}
           </button>
 
           <button
