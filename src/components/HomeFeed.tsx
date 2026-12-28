@@ -40,6 +40,12 @@ interface CachedTopicPage {
   nextPageToken: string | null;
 }
 
+interface CachedHomeFeed {
+  expiresAt: number;
+  historySig: string;
+  videos: YouTubeVideo[];
+}
+
 const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "videos", label: "Videos" },
@@ -51,8 +57,10 @@ const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
 
 const MAX_HOME_VIDEOS = 600;
 const HOME_BATCH_SIZE = 30;
-const PERSONAL_PER_CYCLE = 2; // 2 personalized : 1 general (~67% history / ~33% discovery)
-const TOPIC_CACHE_TTL_MS = 15 * 60 * 1000;
+const PERSONAL_PER_CYCLE = 2;
+const TOPIC_CACHE_TTL_MS = 30 * 60 * 1000;
+const HOME_CACHE_KEY = "santube_home_feed_cache_v1";
+const HOME_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function shuffleVideos(arr: YouTubeVideo[]): YouTubeVideo[] {
   const copy = [...arr];
@@ -69,7 +77,7 @@ function readTopicCache(query: string, pageToken: string): CachedTopicPage | nul
   if (typeof window === "undefined") return null;
   const key = `${TOPIC_CACHE_PREFIX}${query.trim().toLowerCase()}:${pageToken || "first"}`;
   try {
-    const raw = window.sessionStorage.getItem(key);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedTopicPage;
     if (
@@ -77,7 +85,7 @@ function readTopicCache(query: string, pageToken: string): CachedTopicPage | nul
       typeof parsed.expiresAt !== "number" ||
       Date.now() > parsed.expiresAt
     ) {
-      window.sessionStorage.removeItem(key);
+      window.localStorage.removeItem(key);
       return null;
     }
     if (!Array.isArray(parsed.videos)) return null;
@@ -101,9 +109,70 @@ function writeTopicCache(
       videos,
       nextPageToken,
     };
-    window.sessionStorage.setItem(key, JSON.stringify(payload));
+    window.localStorage.setItem(key, JSON.stringify(payload));
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+function readHomeCache(historySig: string): YouTubeVideo[] | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(HOME_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedHomeFeed;
+    if (
+      !parsed ||
+      typeof parsed.expiresAt !== "number" ||
+      Date.now() > parsed.expiresAt ||
+      parsed.historySig !== historySig ||
+      !Array.isArray(parsed.videos) ||
+      parsed.videos.length === 0
+    ) {
+      return null;
+    }
+    return parsed.videos;
+  } catch {
+    return null;
+  }
+}
+
+function writeHomeCache(historySig: string, videos: YouTubeVideo[]) {
+  if (typeof window === "undefined" || videos.length === 0) return;
+  try {
+    const payload: CachedHomeFeed = {
+      expiresAt: Date.now() + HOME_CACHE_TTL_MS,
+      historySig,
+      videos: videos.slice(0, HOME_BATCH_SIZE),
+    };
+    window.localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearHomeAndStaleTopicCache() {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(HOME_CACHE_KEY);
+    const active = new Set(
+      getSearchHistory().map((item) => item.query.trim().toLowerCase())
+    );
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(TOPIC_CACHE_PREFIX)) continue;
+      const rest = key.slice(TOPIC_CACHE_PREFIX.length);
+      const topicName = rest.split(":")[0];
+      if (!active.has(topicName)) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -192,9 +261,11 @@ export function HomeFeed() {
       const nextSig = getHistorySignature();
       const prevSig = lastHistorySigRef.current;
       lastHistorySigRef.current = nextSig;
-      // Ignore thumbnail-only updates so we never trigger an extra refetch
-      if (!query && category === "0" && prevSig !== nextSig) {
-        setHistoryVersion((v) => v + 1);
+      if (prevSig !== nextSig) {
+        clearHomeAndStaleTopicCache();
+        if (!query && category === "0") {
+          setHistoryVersion((v) => v + 1);
+        }
       }
     };
 
@@ -235,8 +306,7 @@ export function HomeFeed() {
           ? `&pageToken=${encodeURIComponent(token)}`
           : "";
         const res = await fetch(
-          `/api/search?q=${encodeURIComponent(state.query)}&order=relevance${tokenParam}`,
-          { cache: "no-store" }
+          `/api/search?q=${encodeURIComponent(state.query)}&order=relevance${tokenParam}`
         );
         if (!res.ok) {
           state.exhausted = true;
@@ -328,69 +398,29 @@ export function HomeFeed() {
     [fetchTopicOnce]
   );
 
-  const loadFeed = useCallback(async () => {
-    requestIdRef.current += 1;
-    const reqId = requestIdRef.current;
+  const loadFeed = useCallback(
+    async (forceFresh = false) => {
+      requestIdRef.current += 1;
+      const reqId = requestIdRef.current;
 
-    loadingMoreRef.current = false;
-    homeEmptyStreakRef.current = 0;
-    homePageRef.current = 1;
-    videoIdsRef.current = new Set();
-    topicStatesRef.current = [];
-    generalBufferRef.current = [];
+      loadingMoreRef.current = false;
+      homeEmptyStreakRef.current = 0;
+      homePageRef.current = 1;
+      videoIdsRef.current = new Set();
+      topicStatesRef.current = [];
+      generalBufferRef.current = [];
 
-    setLoading(true);
-    setLoadingMore(false);
-    setError(null);
-    setLoadMoreError(null);
-    setNextPageToken(null);
-    setHasMore(false);
+      setError(null);
+      setLoadMoreError(null);
+      setLoadingMore(false);
+      setNextPageToken(null);
 
-    try {
-      if (query) {
-        const res = await fetch(
-          `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(serverOrder)}`,
-          { cache: "no-store" }
-        );
-        const data = await res.json();
-        if (reqId !== requestIdRef.current) return;
-        if (!res.ok) throw new Error(data.error || "Search failed.");
-
-        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
-          ? data.videos
-          : [];
-        const seen = new Set<string>();
-        const unique: YouTubeVideo[] = [];
-        for (const v of incoming) {
-          if (v?.id && !seen.has(v.id)) {
-            seen.add(v.id);
-            unique.push(v);
-          }
-        }
-        videoIdsRef.current = seen;
-
-        // Attach the top result's thumbnail to this search history row
-        if (unique[0]?.thumbnailUrl) {
-          updateSearchHistoryThumbnail(query, unique[0].thumbnailUrl);
-        }
-
-        const token =
-          typeof data.nextPageToken === "string" &&
-          data.nextPageToken.length > 0
-            ? data.nextPageToken
-            : null;
-
-        setChannel(data.channel || null);
-        setChannelVideos(data.channelVideos || []);
-        setVideos(unique);
-        setNextPageToken(token);
-        setHasMore(Boolean(token));
-      } else {
-        setChannel(null);
-        setChannelVideos([]);
-
-        const topics = category === "0" ? getWeightedSearchTopics(2) : [];
-        if (topics.length > 0) {
+      // Instant Home paint from recent localStorage cache (zero skeleton flash)
+      if (!query && category === "0" && !forceFresh) {
+        const currentSig = getHistorySignature();
+        const cachedVideos = readHomeCache(currentSig);
+        if (cachedVideos) {
+          const topics = getWeightedSearchTopics(2);
           topicStatesRef.current = topics.map((t) => ({
             query: t.query,
             weight: t.weight,
@@ -398,77 +428,146 @@ export function HomeFeed() {
             nextPageToken: null,
             exhausted: false,
           }));
+          videoIdsRef.current = new Set(cachedVideos.map((v) => v.id));
+          setChannel(null);
+          setChannelVideos([]);
+          setVideos(cachedVideos);
+          setHasMore(cachedVideos.length < MAX_HOME_VIDEOS);
+          setLoading(false);
+          return;
         }
-
-        const homePromise = fetch(
-          `/api/home?category=${encodeURIComponent(category)}&page=1&ts=${Date.now()}`,
-          { cache: "no-store" }
-        ).then(async (res) => {
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Could not load videos.");
-          return Array.isArray(data.videos)
-            ? (data.videos as YouTubeVideo[])
-            : [];
-        });
-
-        const personalTarget = topics.length > 0 ? 20 : 0;
-        const [generalIncoming, personalPicked] = await Promise.all([
-          homePromise,
-          topics.length > 0
-            ? drawPersonalizedBatch(personalTarget)
-            : Promise.resolve([]),
-        ]);
-
-        if (reqId !== requestIdRef.current) return;
-
-        const generalTarget =
-          personalPicked.length > 0
-            ? HOME_BATCH_SIZE - personalPicked.length
-            : HOME_BATCH_SIZE;
-        const generalShuffled = shuffleVideos(generalIncoming);
-        const personalIds = new Set(personalPicked.map((v) => v.id));
-        const generalClean = generalShuffled.filter(
-          (v) => v?.id && !personalIds.has(v.id)
-        );
-
-        const generalUsed = generalClean.slice(0, generalTarget);
-        generalBufferRef.current = generalClean.slice(generalTarget);
-
-        const mixed =
-          personalPicked.length > 0
-            ? interleaveFeeds(personalPicked, generalUsed, HOME_BATCH_SIZE)
-            : generalClean;
-
-        const seen = new Set<string>();
-        const unique: YouTubeVideo[] = [];
-        for (const v of mixed) {
-          if (v?.id && !seen.has(v.id)) {
-            seen.add(v.id);
-            unique.push(v);
-          }
-        }
-        videoIdsRef.current = seen;
-
-        setVideos(unique);
-        setHasMore(unique.length > 0 && unique.length < MAX_HOME_VIDEOS);
       }
-    } catch (err) {
-      if (reqId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : "Something went wrong.");
-      setVideos([]);
-      setChannel(null);
-      setChannelVideos([]);
-      setNextPageToken(null);
+
+      setLoading(true);
       setHasMore(false);
-    } finally {
-      if (reqId === requestIdRef.current) {
-        setLoading(false);
+
+      try {
+        if (query) {
+          const res = await fetch(
+            `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(serverOrder)}`
+          );
+          const data = await res.json();
+          if (reqId !== requestIdRef.current) return;
+          if (!res.ok) throw new Error(data.error || "Search failed.");
+
+          const incoming: YouTubeVideo[] = Array.isArray(data.videos)
+            ? data.videos
+            : [];
+          const seen = new Set<string>();
+          const unique: YouTubeVideo[] = [];
+          for (const v of incoming) {
+            if (v?.id && !seen.has(v.id)) {
+              seen.add(v.id);
+              unique.push(v);
+            }
+          }
+          videoIdsRef.current = seen;
+
+          if (unique[0]?.thumbnailUrl) {
+            updateSearchHistoryThumbnail(query, unique[0].thumbnailUrl);
+          }
+
+          const token =
+            typeof data.nextPageToken === "string" &&
+            data.nextPageToken.length > 0
+              ? data.nextPageToken
+              : null;
+
+          setChannel(data.channel || null);
+          setChannelVideos(data.channelVideos || []);
+          setVideos(unique);
+          setNextPageToken(token);
+          setHasMore(Boolean(token));
+        } else {
+          setChannel(null);
+          setChannelVideos([]);
+
+          const topics = category === "0" ? getWeightedSearchTopics(2) : [];
+          if (topics.length > 0) {
+            topicStatesRef.current = topics.map((t) => ({
+              query: t.query,
+              weight: t.weight,
+              buffer: [],
+              nextPageToken: null,
+              exhausted: false,
+            }));
+          }
+
+          const freshQuery = forceFresh ? `&ts=${Date.now()}` : "";
+          const homePromise = fetch(
+            `/api/home?category=${encodeURIComponent(category)}&page=1${freshQuery}`
+          ).then(async (res) => {
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Could not load videos.");
+            return Array.isArray(data.videos)
+              ? (data.videos as YouTubeVideo[])
+              : [];
+          });
+
+          const personalTarget = topics.length > 0 ? 20 : 0;
+          const [generalIncoming, personalPicked] = await Promise.all([
+            homePromise,
+            topics.length > 0
+              ? drawPersonalizedBatch(personalTarget)
+              : Promise.resolve([]),
+          ]);
+
+          if (reqId !== requestIdRef.current) return;
+
+          const generalTarget =
+            personalPicked.length > 0
+              ? HOME_BATCH_SIZE - personalPicked.length
+              : HOME_BATCH_SIZE;
+          const generalShuffled = shuffleVideos(generalIncoming);
+          const personalIds = new Set(personalPicked.map((v) => v.id));
+          const generalClean = generalShuffled.filter(
+            (v) => v?.id && !personalIds.has(v.id)
+          );
+
+          const generalUsed = generalClean.slice(0, generalTarget);
+          generalBufferRef.current = generalClean.slice(generalTarget);
+
+          const mixed =
+            personalPicked.length > 0
+              ? interleaveFeeds(personalPicked, generalUsed, HOME_BATCH_SIZE)
+              : generalClean;
+
+          const seen = new Set<string>();
+          const unique: YouTubeVideo[] = [];
+          for (const v of mixed) {
+            if (v?.id && !seen.has(v.id)) {
+              seen.add(v.id);
+              unique.push(v);
+            }
+          }
+          videoIdsRef.current = seen;
+
+          if (category === "0") {
+            writeHomeCache(getHistorySignature(), unique);
+          }
+
+          setVideos(unique);
+          setHasMore(unique.length > 0 && unique.length < MAX_HOME_VIDEOS);
+        }
+      } catch (err) {
+        if (reqId !== requestIdRef.current) return;
+        setError(err instanceof Error ? err.message : "Something went wrong.");
+        setVideos([]);
+        setChannel(null);
+        setChannelVideos([]);
+        setNextPageToken(null);
+        setHasMore(false);
+      } finally {
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+        }
       }
-    }
-  }, [query, category, serverOrder, drawPersonalizedBatch]);
+    },
+    [query, category, serverOrder, drawPersonalizedBatch]
+  );
 
   useEffect(() => {
-    loadFeed();
+    loadFeed(false);
   }, [loadFeed, refreshToken, historyVersion]);
 
   const loadMore = useCallback(async () => {
@@ -488,8 +587,7 @@ export function HomeFeed() {
         const res = await fetch(
           `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(
             serverOrder
-          )}&pageToken=${encodeURIComponent(nextPageToken || "")}`,
-          { cache: "no-store" }
+          )}&pageToken=${encodeURIComponent(nextPageToken || "")}`
         );
         const data = await res.json();
         if (reqId !== requestIdRef.current) return;
@@ -530,8 +628,7 @@ export function HomeFeed() {
         } else {
           homePageRef.current += 1;
           generalPromise = fetch(
-            `/api/home?category=${encodeURIComponent(category)}&page=${homePageRef.current}&ts=${Date.now()}`,
-            { cache: "no-store" }
+            `/api/home?category=${encodeURIComponent(category)}&page=${homePageRef.current}`
           ).then(async (res) => {
             const data = await res.json();
             if (!res.ok)
@@ -711,7 +808,7 @@ export function HomeFeed() {
             ))}
             <button
               type="button"
-              onClick={loadFeed}
+              onClick={() => loadFeed(true)}
               className="ml-auto min-h-[34px] shrink-0 touch-manipulation rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition active:scale-95 hover:bg-zinc-800"
             >
               ↻ Refresh mix
@@ -726,7 +823,7 @@ export function HomeFeed() {
           <span>{error}</span>
           <button
             type="button"
-            onClick={loadFeed}
+            onClick={() => loadFeed(true)}
             className="min-h-[36px] touch-manipulation rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-black transition active:scale-95"
           >
             Retry
