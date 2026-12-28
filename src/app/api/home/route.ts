@@ -53,12 +53,12 @@ export async function GET(request: NextRequest) {
     const pickedTopics = shuffle(pool).slice(0, 2);
 
     const batches = await Promise.allSettled(
-      pickedTopics.map((topic) =>
-        yt.search(topic, {
-          type: "video",
-        })
-      )
-    );
+  pickedTopics.map((topic) =>
+    yt.search(topic, {
+      type: "video",
+    })
+  )
+);
 
     const seen = new Set<string>();
     const channelCounts = new Map<string, number>();
