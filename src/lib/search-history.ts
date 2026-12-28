@@ -2,6 +2,7 @@ export interface SearchHistoryItem {
   query: string;
   count: number;
   lastSearchedAt: number;
+  thumbnailUrl?: string;
 }
 
 export interface WeightedSearchTopic {
@@ -29,6 +30,11 @@ function isUrlOrVideoId(raw: string): boolean {
   return false;
 }
 
+function isSafeHttpUrl(url?: string): boolean {
+  if (!url || typeof url !== "string") return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
 function emitUpdate() {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(SEARCH_HISTORY_EVENT));
@@ -41,7 +47,10 @@ function clearTopicCache(normalizedTarget?: string) {
     for (let i = 0; i < window.sessionStorage.length; i++) {
       const key = window.sessionStorage.key(i);
       if (!key || !key.startsWith(TOPIC_CACHE_PREFIX)) continue;
-      if (!normalizedTarget || key.startsWith(`${TOPIC_CACHE_PREFIX}${normalizedTarget}:`)) {
+      if (
+        !normalizedTarget ||
+        key.startsWith(`${TOPIC_CACHE_PREFIX}${normalizedTarget}:`)
+      ) {
         keysToRemove.push(key);
       }
     }
@@ -71,6 +80,9 @@ export function getSearchHistory(): SearchHistoryItem[] {
           query: entry.query.trim(),
           count: Math.max(1, Number(entry.count) || 1),
           lastSearchedAt: Number(entry.lastSearchedAt) || Date.now(),
+          thumbnailUrl: isSafeHttpUrl(entry.thumbnailUrl)
+            ? entry.thumbnailUrl.trim()
+            : undefined,
         });
       }
     }
@@ -93,27 +105,53 @@ function saveSearchHistory(items: SearchHistoryItem[]) {
   emitUpdate();
 }
 
-export function recordSearchHistory(rawQuery: string): void {
+export function recordSearchHistory(
+  rawQuery: string,
+  thumbnailUrl?: string
+): void {
   if (typeof window === "undefined") return;
   const cleaned = rawQuery.trim().replace(/\s+/g, " ");
   if (cleaned.length < 2 || isUrlOrVideoId(cleaned)) return;
 
   const target = normalizeQuery(cleaned);
   const current = getSearchHistory();
-  const existing = current.find((item) => normalizeQuery(item.query) === target);
+  const existing = current.find(
+    (item) => normalizeQuery(item.query) === target
+  );
+  const safeThumb = isSafeHttpUrl(thumbnailUrl)
+    ? thumbnailUrl!.trim()
+    : undefined;
 
   if (existing) {
     existing.query = cleaned;
     existing.count += 1;
     existing.lastSearchedAt = Date.now();
+    if (safeThumb) existing.thumbnailUrl = safeThumb;
   } else {
     current.unshift({
       query: cleaned,
       count: 1,
       lastSearchedAt: Date.now(),
+      thumbnailUrl: safeThumb,
     });
   }
 
+  saveSearchHistory(current);
+}
+
+export function updateSearchHistoryThumbnail(
+  rawQuery: string,
+  thumbnailUrl: string
+): void {
+  if (typeof window === "undefined" || !isSafeHttpUrl(thumbnailUrl)) return;
+  const target = normalizeQuery(rawQuery);
+  const current = getSearchHistory();
+  const existing = current.find(
+    (item) => normalizeQuery(item.query) === target
+  );
+  if (!existing || existing.thumbnailUrl === thumbnailUrl.trim()) return;
+
+  existing.thumbnailUrl = thumbnailUrl.trim();
   saveSearchHistory(current);
 }
 
@@ -140,7 +178,6 @@ export function clearSearchHistory(): void {
 
 /**
  * Returns top search topics weighted by search count + recency.
- * Example: searching "comedy" 6x and "music" 2x yields ~75% comedy / ~25% music.
  */
 export function getWeightedSearchTopics(limit = 2): WeightedSearchTopic[] {
   const items = getSearchHistory();
