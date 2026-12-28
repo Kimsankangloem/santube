@@ -12,7 +12,7 @@ export function WatchPlayer({
   title: string;
   embedHintBlocked?: boolean;
 }) {
-  const [mode, setMode] = useState<"nocookie" | "standard">("nocookie");
+  const [mode, setMode] = useState<"nocookie" | "standard">("standard");
 
   return (
     <div className="space-y-2">
