@@ -24,12 +24,17 @@ export function WatchPlayer({
     mode,
     autoplay,
     supportsExternalPip,
+    dockDragging,
     registerWatchSlot,
     updateActiveMeta,
     unregisterWatchSlot,
     toggleAutoplay,
     minimizeToCorner,
     toggleExternalPip,
+    onDockDragStart,
+    onDockDragMove,
+    onDockDragEnd,
+    onDockDragCancel,
   } = useMiniPlayer();
 
   const metaRef = useRef({
@@ -91,12 +96,37 @@ export function WatchPlayer({
           />
         )}
 
+        {/* Top pull-down handle to shrink into floating mini-player */}
+        {!inExternalPip && (
+          <div
+            role="slider"
+            aria-label="Pull down to minimize video"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={dockDragging ? 50 : 0}
+            tabIndex={0}
+            onPointerDown={onDockDragStart}
+            onPointerMove={onDockDragMove}
+            onPointerUp={onDockDragEnd}
+            onPointerCancel={onDockDragCancel}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" || e.key === "Enter") {
+                e.preventDefault();
+                minimizeToCorner();
+              }
+            }}
+            className="-mt-2.5 flex h-7 w-full cursor-grab touch-none select-none items-center justify-center bg-[#0f0f0f] active:cursor-grabbing sm:mt-0 sm:h-4 sm:opacity-50 sm:transition-opacity sm:hover:opacity-100"
+          >
+            <span className="h-1 w-11 rounded-full bg-zinc-500/80 transition-colors hover:bg-zinc-300" />
+          </div>
+        )}
+
         {/* Reserved 16:9 slot where MiniPlayerProvider positions the live iframe */}
         <div
           ref={slotRef}
           className="relative aspect-video w-full overflow-hidden bg-black sm:rounded-xl"
         >
-          {inExternalPip && (
+          {inExternalPip ? (
             <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-zinc-950 p-4 text-center">
               <p className="text-sm font-medium text-zinc-200">
                 Playing in Picture-in-Picture window
@@ -109,7 +139,11 @@ export function WatchPlayer({
                 Return to player
               </button>
             </div>
-          )}
+          ) : dockDragging ? (
+            <div className="flex h-full w-full items-center justify-center bg-zinc-950/85 text-xs font-medium text-zinc-400">
+              Release for mini-player
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -125,7 +159,7 @@ export function WatchPlayer({
         )}
 
         <div className="flex items-center gap-2">
-          {/* In-app floating mini-player icon: shrinks to corner and returns to feed */}
+          {/* In-app floating mini-player icon */}
           <button
             type="button"
             onClick={minimizeToCorner}
