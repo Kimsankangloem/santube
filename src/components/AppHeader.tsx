@@ -307,9 +307,17 @@ export function AppHeader() {
             className="flex shrink-0 items-center gap-2 rounded-lg py-1 pr-1 transition active:scale-95"
             aria-label="SanTube Home"
           >
-            <span className="flex h-7 w-9 items-center justify-center rounded-lg bg-[#ff0033] text-xs font-black text-white">
-              ▶
-            </span>
+            <svg
+              viewBox="0 0 28 20"
+              className="h-[22px] w-[31px] shrink-0 sm:h-6 sm:w-[34px]"
+              aria-hidden="true"
+            >
+              <path
+                fill="#ff0000"
+                d="M27.4 3.12a3.52 3.52 0 0 0-2.48-2.49C22.73 0 14 0 14 0S5.27 0 3.08.63A3.52 3.52 0 0 0 .6 3.12C0 5.33 0 10 0 10s0 4.67.6 6.88a3.52 3.52 0 0 0 2.48 2.49C5.27 20 14 20 14 20s8.73 0 10.92-.63a3.52 3.52 0 0 0 2.48-2.49C28 14.67 28 10 28 10s0-4.67-.6-6.88z"
+              />
+              <polygon points="11.2,5.7 11.2,14.3 18.6,10" fill="#ffffff" />
+            </svg>
             <span className="text-base font-bold tracking-tight text-white sm:text-lg">
               SanTube
             </span>
