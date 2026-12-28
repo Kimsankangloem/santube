@@ -56,20 +56,20 @@ export function VideoCard({
     return (
       <Link
         href={`/watch?v=${video.id}`}
-        className="group flex flex-col gap-3 sm:flex-row sm:gap-4"
+        className="group flex w-full flex-col gap-3 sm:flex-row sm:items-start sm:gap-4"
       >
-        <div className="relative aspect-video w-full shrink-0 overflow-hidden bg-zinc-900 sm:w-80 sm:rounded-xl md:w-96">
+        <div className="relative aspect-video w-full shrink-0 self-start overflow-hidden bg-zinc-900 sm:w-80 sm:rounded-xl md:w-96">
           {video.thumbnailUrl && (
             <img
               src={video.thumbnailUrl}
               alt={video.title}
               loading="lazy"
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
+              className="absolute inset-0 h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
             />
           )}
 
-          <div className="absolute right-2 top-2 flex gap-1.5 opacity-95 sm:opacity-0 sm:transition sm:group-hover:opacity-100">
+          <div className="absolute right-2 top-2 z-10 flex gap-1.5 opacity-95 sm:opacity-0 sm:transition sm:group-hover:opacity-100">
             <button
               type="button"
               onClick={onFav}
@@ -94,7 +94,7 @@ export function VideoCard({
 
           {duration && (
             <span
-              className={`absolute bottom-2 right-2 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+              className={`absolute bottom-2 right-2 z-10 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                 video.isLive
                   ? "bg-[#ff0033] text-white"
                   : "bg-black/85 text-white"
@@ -132,9 +132,11 @@ export function VideoCard({
             </span>
           </div>
           {video.description && (
-            <p className="mt-2 hidden line-clamp-2 text-xs leading-relaxed text-zinc-400 sm:block">
-              {video.description}
-            </p>
+            <div className="mt-2 hidden sm:block">
+              <p className="line-clamp-2 break-words text-xs leading-relaxed text-zinc-400">
+                {video.description}
+              </p>
+            </div>
           )}
         </div>
       </Link>
@@ -148,18 +150,18 @@ export function VideoCard({
         compact ? "w-56 shrink-0 sm:w-60" : "w-full"
       }`}
     >
-      <div className="relative aspect-video w-full overflow-hidden bg-zinc-900 sm:rounded-xl">
+      <div className="relative aspect-video w-full shrink-0 overflow-hidden bg-zinc-900 sm:rounded-xl">
         {video.thumbnailUrl && (
           <img
             src={video.thumbnailUrl}
             alt={video.title}
             loading="lazy"
             referrerPolicy="no-referrer"
-            className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+            className="absolute inset-0 h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
           />
         )}
 
-        <div className="absolute right-2 top-2 flex gap-1.5 opacity-95 sm:opacity-0 sm:transition sm:group-hover:opacity-100">
+        <div className="absolute right-2 top-2 z-10 flex gap-1.5 opacity-95 sm:opacity-0 sm:transition sm:group-hover:opacity-100">
           <button
             type="button"
             onClick={onFav}
@@ -184,7 +186,7 @@ export function VideoCard({
 
         {duration && (
           <span
-            className={`absolute bottom-2 right-2 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+            className={`absolute bottom-2 right-2 z-10 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
               video.isLive
                 ? "bg-[#ff0033] text-white"
                 : "bg-black/85 text-white"
