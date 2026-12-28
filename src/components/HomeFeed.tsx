@@ -7,6 +7,16 @@ import {
   type YouTubeChannel,
   type YouTubeVideo,
 } from "@/lib/youtube";
+import {
+  SEARCH_HISTORY_EVENT,
+  TOPIC_CACHE_PREFIX,
+  clearSearchHistory,
+  getSearchHistory,
+  getWeightedSearchTopics,
+  recordSearchHistory,
+  removeSearchHistoryItem,
+  type SearchHistoryItem,
+} from "@/lib/search-history";
 import { ChannelCard } from "./ChannelCard";
 import { VideoCard } from "./VideoCard";
 
@@ -18,6 +28,20 @@ type SearchFilter =
   | "viewCount"
   | "short";
 
+interface TopicState {
+  query: string;
+  weight: number;
+  buffer: YouTubeVideo[];
+  nextPageToken: string | null;
+  exhausted: boolean;
+}
+
+interface CachedTopicPage {
+  expiresAt: number;
+  videos: YouTubeVideo[];
+  nextPageToken: string | null;
+}
+
 const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "videos", label: "Videos" },
@@ -28,6 +52,79 @@ const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
 ];
 
 const MAX_HOME_VIDEOS = 600;
+const HOME_BATCH_SIZE = 30;
+const PERSONAL_PER_CYCLE = 2; // 2 personalized : 1 general (~67% history / ~33% discovery)
+const TOPIC_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function shuffleVideos(arr: YouTubeVideo[]): YouTubeVideo[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function readTopicCache(query: string, pageToken: string): CachedTopicPage | null {
+  if (typeof window === "undefined") return null;
+  const key = `${TOPIC_CACHE_PREFIX}${query.trim().toLowerCase()}:${pageToken || "first"}`;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedTopicPage;
+    if (!parsed || typeof parsed.expiresAt !== "number" || Date.now() > parsed.expiresAt) {
+      window.sessionStorage.removeItem(key);
+      return null;
+    }
+    if (!Array.isArray(parsed.videos)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeTopicCache(
+  query: string,
+  pageToken: string,
+  videos: YouTubeVideo[],
+  nextPageToken: string | null
+) {
+  if (typeof window === "undefined") return;
+  const key = `${TOPIC_CACHE_PREFIX}${query.trim().toLowerCase()}:${pageToken || "first"}`;
+  try {
+    const payload: CachedTopicPage = {
+      expiresAt: Date.now() + TOPIC_CACHE_TTL_MS,
+      videos,
+      nextPageToken,
+    };
+    window.sessionStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function interleaveFeeds(
+  personal: YouTubeVideo[],
+  general: YouTubeVideo[],
+  target: number
+): YouTubeVideo[] {
+  const result: YouTubeVideo[] = [];
+  let p = 0;
+  let g = 0;
+
+  while (result.length < target && (p < personal.length || g < general.length)) {
+    for (let i = 0; i < PERSONAL_PER_CYCLE && p < personal.length && result.length < target; i++) {
+      result.push(personal[p++]);
+    }
+    if (g < general.length && result.length < target) {
+      result.push(general[g++]);
+    }
+  }
+
+  return result;
+}
 
 export function HomeFeed() {
   const router = useRouter();
@@ -46,12 +143,18 @@ export function HomeFeed() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [history, setHistory] = useState<SearchHistoryItem[]>([]);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [isPersonalized, setIsPersonalized] = useState(false);
 
   const requestIdRef = useRef(0);
   const loadingMoreRef = useRef(false);
-  const videoIdsRef = useRef<Set<string>>(new Set());
+  const videoIdsRef = useRef(new Set<string>());
   const homeEmptyStreakRef = useRef(0);
   const homePageRef = useRef(1);
+  const topicStatesRef = useRef<TopicState[]>([]);
+  const generalBufferRef = useRef<YouTubeVideo[]>([]);
+  const lastRecordedQueryRef = useRef("");
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const serverOrder =
@@ -61,6 +164,127 @@ export function HomeFeed() {
       ? "viewCount"
       : "relevance";
 
+  // Keep search history list synced across components and tabs
+  useEffect(() => {
+    const syncHistory = () => setHistory(getSearchHistory());
+    syncHistory();
+    window.addEventListener(SEARCH_HISTORY_EVENT, syncHistory);
+    window.addEventListener("storage", syncHistory);
+    return () => {
+      window.removeEventListener(SEARCH_HISTORY_EVENT, syncHistory);
+      window.removeEventListener("storage", syncHistory);
+    };
+  }, []);
+
+  // Record each new search query once (not on filter changes or pagination)
+  useEffect(() => {
+    if (!query) {
+      lastRecordedQueryRef.current = "";
+      return;
+    }
+    const normalized = query.toLowerCase();
+    if (lastRecordedQueryRef.current === normalized) return;
+    lastRecordedQueryRef.current = normalized;
+    recordSearchHistory(query);
+  }, [query]);
+
+  const fetchTopicOnce = useCallback(async (state: TopicState) => {
+    if (state.exhausted) return;
+    const token = state.nextPageToken || "";
+
+    try {
+      let incoming: YouTubeVideo[] = [];
+      let nextToken: string | null = null;
+
+      const cached = readTopicCache(state.query, token);
+      if (cached) {
+        incoming = cached.videos;
+        nextToken = cached.nextPageToken;
+      } else {
+        const tokenParam = token ? `&pageToken=${encodeURIComponent(token)}` : "";
+        const res = await fetch(
+          `/api/search?q=${encodeURIComponent(state.query)}&order=relevance${tokenParam}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) {
+          state.exhausted = true;
+          return;
+        }
+        const data = await res.json();
+        incoming = Array.isArray(data.videos) ? data.videos : [];
+        nextToken =
+          typeof data.nextPageToken === "string" && data.nextPageToken.length > 0
+            ? data.nextPageToken
+            : null;
+        writeTopicCache(state.query, token, incoming, nextToken);
+      }
+
+      const existingInBuffer = new Set(state.buffer.map((v) => v.id));
+      const fresh = incoming.filter(
+        (v) => v?.id && !videoIdsRef.current.has(v.id) && !existingInBuffer.has(v.id)
+      );
+      state.buffer.push(...shuffleVideos(fresh));
+
+      if (!nextToken || nextToken === state.nextPageToken) {
+        state.exhausted = true;
+        state.nextPageToken = null;
+      } else {
+        state.nextPageToken = nextToken;
+      }
+    } catch {
+      state.exhausted = true;
+    }
+  }, []);
+
+  const drawPersonalizedBatch = useCallback(
+    async (targetPersonalCount: number): Promise<YouTubeVideo[]> => {
+      const states = topicStatesRef.current;
+      if (states.length === 0) return [];
+
+      // Only hit /api/search when a topic's local buffer runs low
+      await Promise.all(
+        states.map((state) => {
+          const share = Math.max(4, Math.ceil(targetPersonalCount * state.weight));
+          if (state.buffer.length < share && !state.exhausted) {
+            return fetchTopicOnce(state);
+          }
+          return Promise.resolve();
+        })
+      );
+
+      const picked: YouTubeVideo[] = [];
+      const pickedIds = new Set<string>();
+
+      // First pass: weighted share per topic
+      for (const state of states) {
+        const share = Math.max(1, Math.round(targetPersonalCount * state.weight));
+        let taken = 0;
+        while (taken < share && state.buffer.length > 0 && picked.length < targetPersonalCount) {
+          const candidate = state.buffer.shift();
+          if (candidate?.id && !videoIdsRef.current.has(candidate.id) && !pickedIds.has(candidate.id)) {
+            pickedIds.add(candidate.id);
+            picked.push(candidate);
+            taken += 1;
+          }
+        }
+      }
+
+      // Second pass: top up from whichever topic still has videos buffered
+      for (const state of states) {
+        while (state.buffer.length > 0 && picked.length < targetPersonalCount) {
+          const candidate = state.buffer.shift();
+          if (candidate?.id && !videoIdsRef.current.has(candidate.id) && !pickedIds.has(candidate.id)) {
+            pickedIds.add(candidate.id);
+            picked.push(candidate);
+          }
+        }
+      }
+
+      return shuffleVideos(picked);
+    },
+    [fetchTopicOnce]
+  );
+
   const loadFeed = useCallback(async () => {
     requestIdRef.current += 1;
     const reqId = requestIdRef.current;
@@ -69,6 +293,8 @@ export function HomeFeed() {
     homeEmptyStreakRef.current = 0;
     homePageRef.current = 1;
     videoIdsRef.current = new Set();
+    topicStatesRef.current = [];
+    generalBufferRef.current = [];
 
     setLoading(true);
     setLoadingMore(false);
@@ -76,6 +302,7 @@ export function HomeFeed() {
     setLoadMoreError(null);
     setNextPageToken(null);
     setHasMore(false);
+    setIsPersonalized(false);
 
     try {
       if (query) {
@@ -113,20 +340,54 @@ export function HomeFeed() {
       } else {
         setChannel(null);
         setChannelVideos([]);
-        const res = await fetch(
+
+        // Personalize only on the "All" Home tab when search history exists
+        const topics = category === "0" ? getWeightedSearchTopics(2) : [];
+        if (topics.length > 0) {
+          topicStatesRef.current = topics.map((t) => ({
+            query: t.query,
+            weight: t.weight,
+            buffer: [],
+            nextPageToken: null,
+            exhausted: false,
+          }));
+        }
+
+        const homePromise = fetch(
           `/api/home?category=${encodeURIComponent(category)}&page=1&ts=${Date.now()}`,
           { cache: "no-store" }
-        );
-        const data = await res.json();
-        if (reqId !== requestIdRef.current) return;
-        if (!res.ok) throw new Error(data.error || "Could not load videos.");
+        ).then(async (res) => {
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Could not load videos.");
+          return Array.isArray(data.videos) ? (data.videos as YouTubeVideo[]) : [];
+        });
 
-        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
-          ? data.videos
-          : [];
+        const personalTarget = topics.length > 0 ? 20 : 0;
+        const [generalIncoming, personalPicked] = await Promise.all([
+          homePromise,
+          topics.length > 0 ? drawPersonalizedBatch(personalTarget) : Promise.resolve([]),
+        ]);
+
+        if (reqId !== requestIdRef.current) return;
+
+        const generalTarget = personalPicked.length > 0 ? HOME_BATCH_SIZE - personalPicked.length : HOME_BATCH_SIZE;
+        const generalShuffled = shuffleVideos(generalIncoming);
+        const personalIds = new Set(personalPicked.map((v) => v.id));
+        const generalClean = generalShuffled.filter(
+          (v) => v?.id && !personalIds.has(v.id)
+        );
+
+        const generalUsed = generalClean.slice(0, generalTarget);
+        generalBufferRef.current = generalClean.slice(generalTarget);
+
+        const mixed =
+          personalPicked.length > 0
+            ? interleaveFeeds(personalPicked, generalUsed, HOME_BATCH_SIZE)
+            : generalClean;
+
         const seen = new Set<string>();
         const unique: YouTubeVideo[] = [];
-        for (const v of incoming) {
+        for (const v of mixed) {
           if (v?.id && !seen.has(v.id)) {
             seen.add(v.id);
             unique.push(v);
@@ -134,6 +395,7 @@ export function HomeFeed() {
         }
         videoIdsRef.current = seen;
 
+        setIsPersonalized(personalPicked.length > 0);
         setVideos(unique);
         setHasMore(unique.length > 0 && unique.length < MAX_HOME_VIDEOS);
       }
@@ -150,11 +412,11 @@ export function HomeFeed() {
         setLoading(false);
       }
     }
-  }, [query, category, serverOrder]);
+  }, [query, category, serverOrder, drawPersonalizedBatch]);
 
   useEffect(() => {
     loadFeed();
-  }, [loadFeed, refreshToken]);
+  }, [loadFeed, refreshToken, historyVersion]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadingMoreRef.current || !hasMore) return;
@@ -203,20 +465,44 @@ export function HomeFeed() {
         setNextPageToken(nextToken);
         setHasMore(Boolean(nextToken));
       } else {
-        homePageRef.current += 1;
-        const res = await fetch(
-          `/api/home?category=${encodeURIComponent(category)}&page=${homePageRef.current}&ts=${Date.now()}`,
-          { cache: "no-store" }
-        );
-        const data = await res.json();
-        if (reqId !== requestIdRef.current) return;
-        if (!res.ok) throw new Error(data.error || "Could not load more videos.");
+        const hasTopics = topicStatesRef.current.length > 0;
+        const personalTarget = hasTopics ? 20 : 0;
+        const generalNeeded = hasTopics ? 10 : 24;
 
-        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
-          ? data.videos
-          : [];
+        let generalPromise: Promise<YouTubeVideo[]>;
+        if (generalBufferRef.current.length >= generalNeeded) {
+          const fromBuffer = generalBufferRef.current.splice(0, generalNeeded);
+          generalPromise = Promise.resolve(fromBuffer);
+        } else {
+          homePageRef.current += 1;
+          generalPromise = fetch(
+            `/api/home?category=${encodeURIComponent(category)}&page=${homePageRef.current}&ts=${Date.now()}`,
+            { cache: "no-store" }
+          ).then(async (res) => {
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Could not load more videos.");
+            const incoming = Array.isArray(data.videos) ? (data.videos as YouTubeVideo[]) : [];
+            const combined = [...generalBufferRef.current, ...shuffleVideos(incoming)];
+            const slice = combined.slice(0, generalNeeded);
+            generalBufferRef.current = combined.slice(generalNeeded);
+            return slice;
+          });
+        }
+
+        const [generalSlice, personalSlice] = await Promise.all([
+          generalPromise,
+          hasTopics ? drawPersonalizedBatch(personalTarget) : Promise.resolve([]),
+        ]);
+
+        if (reqId !== requestIdRef.current) return;
+
+        const batch =
+          personalSlice.length > 0
+            ? interleaveFeeds(personalSlice, generalSlice, HOME_BATCH_SIZE)
+            : generalSlice;
+
         const fresh: YouTubeVideo[] = [];
-        for (const v of incoming) {
+        for (const v of batch) {
           if (v?.id && !videoIdsRef.current.has(v.id)) {
             videoIdsRef.current.add(v.id);
             fresh.push(v);
@@ -248,7 +534,7 @@ export function HomeFeed() {
         setLoadingMore(false);
       }
     }
-  }, [loading, hasMore, query, nextPageToken, serverOrder, category]);
+  }, [loading, hasMore, query, nextPageToken, serverOrder, category, drawPersonalizedBatch]);
 
   // Dual trigger: IntersectionObserver + scroll position fallback
   useEffect(() => {
@@ -276,8 +562,6 @@ export function HomeFeed() {
     observer.observe(sentinel);
     window.addEventListener("scroll", checkPosition, { passive: true });
     window.addEventListener("resize", checkPosition, { passive: true });
-
-    // Immediately check in case the sentinel is already near the viewport
     checkPosition();
 
     return () => {
@@ -286,6 +570,20 @@ export function HomeFeed() {
       window.removeEventListener("resize", checkPosition);
     };
   }, [loading, loadingMore, hasMore, loadMoreError, query, filter, loadMore]);
+
+  function handleDeleteHistory(itemQuery: string) {
+    removeSearchHistoryItem(itemQuery);
+    if (!query && category === "0") {
+      setHistoryVersion((v) => v + 1);
+    }
+  }
+
+  function handleClearHistory() {
+    clearSearchHistory();
+    if (!query && category === "0") {
+      setHistoryVersion((v) => v + 1);
+    }
+  }
 
   const showChannelCard =
     Boolean(channel) && filter !== "videos" && filter !== "short";
@@ -304,7 +602,7 @@ export function HomeFeed() {
   const canPaginate = !(query && filter === "channels");
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Category chips (Home) or Filter chips (Search) */}
       <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 sm:px-0">
         {query ? (
@@ -360,6 +658,50 @@ export function HomeFeed() {
           </>
         )}
       </div>
+
+      {/* Compact search history strip on Home (click to search, × to delete) */}
+      {!query && history.length > 0 && (
+        <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 text-xs sm:px-0">
+          <span className="shrink-0 text-[11px] text-zinc-400">
+            {isPersonalized && category === "0"
+              ? "Recent searches (shaping Home):"
+              : "Recent searches:"}
+          </span>
+          {history.slice(0, 10).map((item) => (
+            <div
+              key={item.query.toLowerCase()}
+              className="flex shrink-0 items-center rounded-full border border-zinc-800 bg-zinc-900/90 pl-3 pr-1.5 py-1 text-zinc-200 transition hover:border-zinc-700"
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  router.push(`/?q=${encodeURIComponent(item.query)}`)
+                }
+                className="max-w-[160px] truncate pr-1.5 text-[11px] font-medium hover:text-white"
+                title={`Search "${item.query}" (${item.count}x)`}
+              >
+                {item.query}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeleteHistory(item.query)}
+                aria-label={`Delete "${item.query}" from search history`}
+                title={`Delete "${item.query}"`}
+                className="flex h-4 w-4 items-center justify-center rounded-full text-zinc-400 transition hover:bg-zinc-700 hover:text-white"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={handleClearHistory}
+            className="ml-1 shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
+          >
+            Clear all
+          </button>
+        </div>
+      )}
 
       {/* Error */}
       {error && (
