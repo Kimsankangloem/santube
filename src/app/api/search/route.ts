@@ -10,12 +10,6 @@ import type { YouTubeChannel, YouTubeVideo } from "@/lib/youtube";
 
 export const dynamic = "force-dynamic";
 
-const SORT_MAP: Record<string, "relevance" | "upload_date" | "view_count"> = {
-  relevance: "relevance",
-  date: "upload_date",
-  viewCount: "view_count",
-};
-
 const API_ORDER_MAP: Record<string, "relevance" | "date" | "viewCount"> = {
   relevance: "relevance",
   date: "date",
@@ -26,26 +20,51 @@ export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const query = (searchParams.get("q") || "").trim();
   const orderParam = searchParams.get("order") || "relevance";
+  const pageToken = (searchParams.get("pageToken") || "").trim();
 
   if (!query) {
-    return NextResponse.json({ channel: null, channelVideos: [], videos: [] });
+    return NextResponse.json({
+      channel: null,
+      channelVideos: [],
+      videos: [],
+      nextPageToken: null,
+    });
   }
 
   // 1. Official YouTube Data API v3 (preferred when YOUTUBE_API_KEY is configured)
   if (hasYouTubeApiKey()) {
     try {
       const apiOrder = API_ORDER_MAP[orderParam] || "relevance";
-      const result = await fetchApiSearch(query, apiOrder);
+      const result = await fetchApiSearch(query, apiOrder, pageToken);
       return NextResponse.json({ ...result, mode: "api" });
     } catch (err) {
-      console.error("SanTube YouTube API search error, falling back to keyless:", err);
+      console.error(
+        "SanTube YouTube API search error, falling back to keyless:",
+        err
+      );
+      if (pageToken) {
+        return NextResponse.json(
+          { error: "Could not load more results right now." },
+          { status: 500 }
+        );
+      }
     }
   }
 
-  // 2. Automatic keyless fallback
+  // 2. Automatic keyless fallback (first page only)
+  if (pageToken) {
+    return NextResponse.json({
+      channel: null,
+      channelVideos: [],
+      videos: [],
+      nextPageToken: null,
+      mode: "keyless",
+    });
+  }
+
   try {
     const yt = await getYouTubeClient();
-const search = await yt.search(query);
+    const search = await yt.search(query);
     const results: any[] = Array.isArray(search.results) ? search.results : [];
 
     const rawChannel = results.find((r) => r?.type === "Channel");
@@ -88,6 +107,7 @@ const search = await yt.search(query);
       channel,
       channelVideos,
       videos,
+      nextPageToken: null,
       mode: "keyless",
     });
   } catch (err) {
