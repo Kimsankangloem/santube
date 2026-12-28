@@ -4,9 +4,38 @@
   color-scheme: dark;
 }
 
+html,
 body {
   background-color: #0f0f0f;
   color: #f1f1f1;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    "Noto Sans Khmer",
+    "Khmer Sangam MN",
+    sans-serif;
+}
+
+button,
+a {
+  touch-action: manipulation;
+}
+
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  display: none;
 }
 
 .no-scrollbar::-webkit-scrollbar {
