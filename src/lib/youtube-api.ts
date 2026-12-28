@@ -157,7 +157,7 @@ function mapApiChannel(item: any): {
 
 async function fetchChannelAvatarMap(
   channelIds: string[]
-): Promise> {
+) {
   const unique = Array.from(new Set(channelIds.filter(Boolean))).slice(0, 50);
   const map = new Map<string, string>();
   if (unique.length === 0) return map;
