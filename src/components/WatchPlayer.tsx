@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { buildEmbedUrl } from "@/lib/youtube";
 
 const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
 
@@ -17,11 +16,6 @@ interface YTPlayerInstance {
 }
 
 interface YTPlayerOptions {
-  host?: string;
-  videoId: string;
-  width?: string | number;
-  height?: string | number;
-  playerVars?: Record<string, string | number>;
   events?: {
     onReady?: (event: { target: YTPlayerInstance }) => void;
     onStateChange?: (event: {
@@ -97,9 +91,7 @@ export function WatchPlayer({
   nextVideoTitle?: string;
 }) {
   const router = useRouter();
-  const [mode, setMode] = useState<"nocookie" | "standard">("standard");
   const [autoplay, setAutoplay] = useState(true);
-  const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [autoMuted, setAutoMuted] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
 
@@ -122,7 +114,7 @@ export function WatchPlayer({
     titleRef.current = title;
   }, [title]);
 
-  // Read saved Autoplay preference after mount to avoid hydration mismatches
+  // Load saved Autoplay (next video) preference after mount
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
@@ -130,18 +122,17 @@ export function WatchPlayer({
         setAutoplay(false);
       }
     } catch {
-      // Ignore storage errors in restricted contexts
+      // Ignore storage errors
     }
-    setPrefsLoaded(true);
   }, []);
 
-  // Initialize YouTube IFrame Player API
+  // Mount iframe immediately with autoplay=1, then attach YouTube IFrame API
   useEffect(() => {
-    if (!prefsLoaded) return;
     const container = containerRef.current;
     if (!container) return;
 
     let cancelled = false;
+    let hasStarted = false;
     setAutoMuted(false);
     setCountdown(null);
 
@@ -152,98 +143,71 @@ export function WatchPlayer({
       }
     };
 
-    const mountFallbackIframe = () => {
-      if (cancelled || !containerRef.current) return;
-      const fallbackIframe = document.createElement("iframe");
-      fallbackIframe.src = buildEmbedUrl(videoId, mode, autoplayRef.current);
-      fallbackIframe.title = titleRef.current;
-      fallbackIframe.allow =
-        "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
-      fallbackIframe.referrerPolicy = "strict-origin-when-cross-origin";
-      fallbackIframe.allowFullscreen = true;
-      fallbackIframe.className = "h-full w-full border-0";
-      containerRef.current.innerHTML = "";
-      containerRef.current.appendChild(fallbackIframe);
-    };
+    const params = new URLSearchParams({
+      autoplay: "1",
+      playsinline: "1",
+      rel: "0",
+      enablejsapi: "1",
+      origin: window.location.origin,
+    });
+
+    const iframe = document.createElement("iframe");
+    iframe.id = `santube-player-${videoId}`;
+    iframe.src = `https://www.youtube.com/embed/${videoId}?${params.toString()}`;
+    iframe.title = titleRef.current;
+    iframe.allow =
+      "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+    iframe.referrerPolicy = "strict-origin-when-cross-origin";
+    iframe.allowFullscreen = true;
+    iframe.className = "h-full w-full border-0";
+
+    container.innerHTML = "";
+    container.appendChild(iframe);
 
     loadYouTubeIframeApi()
       .then((YT) => {
         if (cancelled || !containerRef.current) return;
 
-        containerRef.current.innerHTML = "";
-        const mountEl = document.createElement("div");
-        mountEl.className = "h-full w-full";
-        containerRef.current.appendChild(mountEl);
-
-        const host =
-          mode === "standard"
-            ? "https://www.youtube.com"
-            : "https://www.youtube-nocookie.com";
-
-        const player = new YT.Player(mountEl, {
-          host,
-          videoId,
-          width: "100%",
-          height: "100%",
-          playerVars: {
-            autoplay: autoplayRef.current ? 1 : 0,
-            playsinline: 1,
-            rel: 0,
-            enablejsapi: 1,
-            origin: window.location.origin,
-          },
+        const player = new YT.Player(iframe, {
           events: {
             onReady: (event) => {
               if (cancelled) return;
-              const iframe = containerRef.current?.querySelector("iframe");
-              if (iframe) {
-                iframe.title = titleRef.current;
-                iframe.setAttribute(
-                  "allow",
-                  "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                );
-                iframe.setAttribute(
-                  "referrerpolicy",
-                  "strict-origin-when-cross-origin"
-                );
-                iframe.setAttribute("allowfullscreen", "");
-                iframe.className = "h-full w-full border-0";
-              }
-
-              if (!autoplayRef.current) return;
 
               try {
-                const initialState = event.target.getPlayerState();
-                if (initialState !== 1 && initialState !== 3) {
+                const state = event.target.getPlayerState();
+                if (state === 1) {
+                  hasStarted = true;
+                  return;
+                }
+                if (state !== 3) {
                   event.target.playVideo();
                 }
               } catch {
                 // Ignore if player is still settling
               }
 
-              // If browser policy blocked unmuted autoplay, mute and retry so video still plays immediately
+              // If browser policy blocks unmuted autoplay, mute and play immediately
               clearFallbackTimer();
               fallbackTimerRef.current = window.setTimeout(() => {
-                if (cancelled || !autoplayRef.current || !playerRef.current) {
-                  return;
-                }
+                if (cancelled || hasStarted || !playerRef.current) return;
                 try {
                   const state = playerRef.current.getPlayerState();
-                  if (state === -1 || state === 5) {
+                  if (state !== 1 && state !== 3) {
                     playerRef.current.mute();
                     playerRef.current.playVideo();
                     setAutoMuted(true);
                   }
                 } catch {
-                  // Ignore if player was torn down
+                  // Ignore if torn down
                 }
-              }, 1200);
+              }, 1500);
             },
             onStateChange: (event) => {
               if (cancelled) return;
 
-              // 1 = PLAYING, 2 = PAUSED, 3 = BUFFERING
-              if (event.data === 1 || event.data === 2 || event.data === 3) {
+              // 1 = PLAYING
+              if (event.data === 1) {
+                hasStarted = true;
                 clearFallbackTimer();
                 try {
                   if (!event.target.isMuted()) {
@@ -254,7 +218,7 @@ export function WatchPlayer({
                 }
               }
 
-              // 0 = ENDED -> start Up next countdown when Autoplay is ON
+              // 0 = ENDED -> advance only when Autoplay is ON
               if (
                 event.data === 0 &&
                 autoplayRef.current &&
@@ -267,25 +231,9 @@ export function WatchPlayer({
         });
 
         playerRef.current = player;
-
-        // Ensure autoplay permission is set immediately on the newly created iframe
-        const iframe = containerRef.current.querySelector("iframe");
-        if (iframe) {
-          iframe.title = titleRef.current;
-          iframe.setAttribute(
-            "allow",
-            "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          );
-          iframe.setAttribute(
-            "referrerpolicy",
-            "strict-origin-when-cross-origin"
-          );
-          iframe.setAttribute("allowfullscreen", "");
-          iframe.className = "h-full w-full border-0";
-        }
       })
       .catch(() => {
-        mountFallbackIframe();
+        // Direct iframe above keeps playing if the API script is blocked
       });
 
     return () => {
@@ -301,7 +249,7 @@ export function WatchPlayer({
       }
       container.innerHTML = "";
     };
-  }, [videoId, mode, prefsLoaded]);
+  }, [videoId]);
 
   // Handle Up next countdown navigation
   useEffect(() => {
@@ -408,52 +356,40 @@ export function WatchPlayer({
         </div>
       </div>
 
-      <div className="relative flex flex-wrap items-center justify-between gap-2 px-3 text-xs text-[#aaaaaa] sm:px-0">
-        <span>
-          {embedHintBlocked
-            ? "YouTube may restrict embedding for this video if the uploader disabled embeds."
-            : mode === "nocookie"
-            ? "Playing with privacy-enhanced embed."
-            : "Playing with standard YouTube embed."}
-        </span>
+      <div
+        className={`relative flex flex-wrap items-center gap-2 px-3 text-xs text-[#aaaaaa] sm:px-0 ${
+          embedHintBlocked ? "justify-between" : "justify-end"
+        }`}
+      >
+        {embedHintBlocked && (
+          <span>
+            YouTube may restrict embedding for this video if the uploader disabled embeds.
+          </span>
+        )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoplay}
-            onClick={toggleAutoplay}
-            className="flex items-center gap-2 rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoplay}
+          onClick={toggleAutoplay}
+          className="flex items-center gap-2 rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
+        >
+          <span>Autoplay</span>
+          <span
+            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+              autoplay ? "bg-[#ff0000]" : "bg-zinc-600"
+            }`}
           >
-            <span>Autoplay</span>
             <span
-              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                autoplay ? "bg-[#ff0000]" : "bg-zinc-600"
+              className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                autoplay ? "translate-x-3.5" : "translate-x-0.5"
               }`}
-            >
-              <span
-                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                  autoplay ? "translate-x-3.5" : "translate-x-0.5"
-                }`}
-              />
-            </span>
-            <span className={autoplay ? "text-white" : "text-zinc-400"}>
-              {autoplay ? "On" : "Off"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setMode((prev) => (prev === "nocookie" ? "standard" : "nocookie"))
-            }
-            className="rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
-          >
-            {mode === "nocookie"
-              ? "Having trouble? Switch player"
-              : "Switch back to privacy player"}
-          </button>
-        </div>
+            />
+          </span>
+          <span className={autoplay ? "text-white" : "text-zinc-400"}>
+            {autoplay ? "On" : "Off"}
+          </span>
+        </button>
       </div>
     </div>
   );
