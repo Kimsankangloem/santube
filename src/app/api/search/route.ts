@@ -44,9 +44,8 @@ export async function GET(request: NextRequest) {
 
   // 2. Automatic keyless fallback
   try {
-    const sort_by = SORT_MAP[orderParam] || "relevance";
     const yt = await getYouTubeClient();
-    const search = await yt.search(query, { sort_by });
+const search = await yt.search(query);
     const results: any[] = Array.isArray(search.results) ? search.results : [];
 
     const rawChannel = results.find((r) => r?.type === "Channel");
