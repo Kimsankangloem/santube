@@ -51,6 +51,7 @@ export function HomeFeed() {
   const loadingMoreRef = useRef(false);
   const videoIdsRef = useRef<Set<string>>(new Set());
   const homeEmptyStreakRef = useRef(0);
+  const homePageRef = useRef(1);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const serverOrder =
@@ -66,6 +67,7 @@ export function HomeFeed() {
 
     loadingMoreRef.current = false;
     homeEmptyStreakRef.current = 0;
+    homePageRef.current = 1;
     videoIdsRef.current = new Set();
 
     setLoading(true);
@@ -78,7 +80,8 @@ export function HomeFeed() {
     try {
       if (query) {
         const res = await fetch(
-          `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(serverOrder)}`
+          `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(serverOrder)}`,
+          { cache: "no-store" }
         );
         const data = await res.json();
         if (reqId !== requestIdRef.current) return;
@@ -111,7 +114,7 @@ export function HomeFeed() {
         setChannel(null);
         setChannelVideos([]);
         const res = await fetch(
-          `/api/home?category=${encodeURIComponent(category)}&ts=${Date.now()}`,
+          `/api/home?category=${encodeURIComponent(category)}&page=1&ts=${Date.now()}`,
           { cache: "no-store" }
         );
         const data = await res.json();
@@ -170,7 +173,8 @@ export function HomeFeed() {
         const res = await fetch(
           `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(
             serverOrder
-          )}&pageToken=${encodeURIComponent(nextPageToken || "")}`
+          )}&pageToken=${encodeURIComponent(nextPageToken || "")}`,
+          { cache: "no-store" }
         );
         const data = await res.json();
         if (reqId !== requestIdRef.current) return;
@@ -199,8 +203,9 @@ export function HomeFeed() {
         setNextPageToken(nextToken);
         setHasMore(Boolean(nextToken));
       } else {
+        homePageRef.current += 1;
         const res = await fetch(
-          `/api/home?category=${encodeURIComponent(category)}&ts=${Date.now()}`,
+          `/api/home?category=${encodeURIComponent(category)}&page=${homePageRef.current}&ts=${Date.now()}`,
           { cache: "no-store" }
         );
         const data = await res.json();
@@ -227,7 +232,7 @@ export function HomeFeed() {
 
         if (
           videoIdsRef.current.size >= MAX_HOME_VIDEOS ||
-          homeEmptyStreakRef.current >= 3
+          homeEmptyStreakRef.current >= 5
         ) {
           setHasMore(false);
         }
@@ -245,12 +250,19 @@ export function HomeFeed() {
     }
   }, [loading, hasMore, query, nextPageToken, serverOrder, category]);
 
-  // Automatically fetch the next batch as the user approaches the bottom
+  // Dual trigger: IntersectionObserver + scroll position fallback
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel) return;
     if (loading || loadingMore || !hasMore || loadMoreError) return;
     if (query && filter === "channels") return;
+
+    const checkPosition = () => {
+      const rect = sentinel.getBoundingClientRect();
+      if (rect.top <= window.innerHeight + 800) {
+        loadMore();
+      }
+    };
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -258,11 +270,21 @@ export function HomeFeed() {
           loadMore();
         }
       },
-      { rootMargin: "600px 0px" }
+      { rootMargin: "800px 0px" }
     );
 
     observer.observe(sentinel);
-    return () => observer.disconnect();
+    window.addEventListener("scroll", checkPosition, { passive: true });
+    window.addEventListener("resize", checkPosition, { passive: true });
+
+    // Immediately check in case the sentinel is already near the viewport
+    checkPosition();
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", checkPosition);
+      window.removeEventListener("resize", checkPosition);
+    };
   }, [loading, loadingMore, hasMore, loadMoreError, query, filter, loadMore]);
 
   const showChannelCard =
@@ -403,16 +425,26 @@ export function HomeFeed() {
           </div>
         ))}
 
-      {/* Infinite scroll sentinel & status */}
+      {/* Infinite scroll sentinel & manual fallback */}
       {!loading && canPaginate && videos.length > 0 && (
-        <div className="flex flex-col items-center gap-3 py-4">
+        <div className="flex flex-col items-center gap-3 py-6">
           <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
 
           {loadingMore && (
             <div className="flex items-center gap-2 text-xs text-zinc-400">
               <span className="h-4 w-4 animate-spin rounded-full border-2 border-zinc-600 border-t-white" />
-              <span>Loading more videos…</span>
+              <span>Loading more videos… ({visibleVideos.length} loaded)</span>
             </div>
+          )}
+
+          {!loadingMore && hasMore && !loadMoreError && (
+            <button
+              type="button"
+              onClick={loadMore}
+              className="rounded-full border border-zinc-700 bg-zinc-900 px-4 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+            >
+              Load more videos ({visibleVideos.length} loaded)
+            </button>
           )}
 
           {loadMoreError && (
