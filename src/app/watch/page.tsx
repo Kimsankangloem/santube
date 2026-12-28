@@ -44,20 +44,35 @@ async function getWatchData(videoId: string): Promise<{
     const basic: any = info?.basic_info || {};
     const playability: any = info?.playability_status || {};
     const status = playability?.status;
+    const reason = String(playability?.reason || "").toLowerCase();
 
-    if (status === "LOGIN_REQUIRED" || basic.is_family_safe === false) {
+    const isAgeRestricted =
+      basic.is_family_safe === false ||
+      reason.includes("age") ||
+      reason.includes("inappropriate") ||
+      reason.includes("offensive");
+
+    if (isAgeRestricted) {
       return { video: null, channel: null, related: [], blockedReason: "age" };
     }
 
+    const isBotCheck = status === "LOGIN_REQUIRED";
     const secondary: any = info?.secondary_info || {};
     const primary: any = info?.primary_info || {};
+    const resolvedTitle = basic.title || textOf(primary.title);
+
+    // Vercel/cloud IPs often get a LOGIN_REQUIRED bot check; fall back to the direct browser player.
+    if (isBotCheck && !resolvedTitle) {
+      return { video: null, channel: null, related: [], blockedReason: null };
+    }
+
     const owner: any = secondary?.owner?.author || {};
     const avatarUrl = pickBestThumb(owner.thumbnails);
-    const embeddable = playability?.playable_in_embed !== false;
+    const embeddable = isBotCheck ? true : playability?.playable_in_embed !== false;
 
     const video: YouTubeVideo = {
       id: basic.id || videoId,
-      title: basic.title || textOf(primary.title) || "Untitled",
+      title: resolvedTitle || "Untitled",
       description:
         textOf(secondary.description) || basic.short_description || "",
       channelId: basic.channel_id || owner.id || "",
@@ -159,7 +174,10 @@ export default async function WatchPage({
         <WatchPlayer
           videoId={video.id}
           title={video.title}
+          thumbnailUrl={video.thumbnailUrl}
           embedHintBlocked={!video.embeddable}
+          nextVideoId={related[0]?.id}
+          nextVideoTitle={related[0]?.title}
         />
         <WatchActions video={video} channel={channel} />
       </div>
