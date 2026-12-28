@@ -10,12 +10,10 @@ import {
 import {
   SEARCH_HISTORY_EVENT,
   TOPIC_CACHE_PREFIX,
-  clearSearchHistory,
   getSearchHistory,
   getWeightedSearchTopics,
   recordSearchHistory,
-  removeSearchHistoryItem,
-  type SearchHistoryItem,
+  updateSearchHistoryThumbnail,
 } from "@/lib/search-history";
 import { ChannelCard } from "./ChannelCard";
 import { VideoCard } from "./VideoCard";
@@ -74,7 +72,11 @@ function readTopicCache(query: string, pageToken: string): CachedTopicPage | nul
     const raw = window.sessionStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CachedTopicPage;
-    if (!parsed || typeof parsed.expiresAt !== "number" || Date.now() > parsed.expiresAt) {
+    if (
+      !parsed ||
+      typeof parsed.expiresAt !== "number" ||
+      Date.now() > parsed.expiresAt
+    ) {
       window.sessionStorage.removeItem(key);
       return null;
     }
@@ -115,7 +117,11 @@ function interleaveFeeds(
   let g = 0;
 
   while (result.length < target && (p < personal.length || g < general.length)) {
-    for (let i = 0; i < PERSONAL_PER_CYCLE && p < personal.length && result.length < target; i++) {
+    for (
+      let i = 0;
+      i < PERSONAL_PER_CYCLE && p < personal.length && result.length < target;
+      i++
+    ) {
       result.push(personal[p++]);
     }
     if (g < general.length && result.length < target) {
@@ -124,6 +130,13 @@ function interleaveFeeds(
   }
 
   return result;
+}
+
+function getHistorySignature(): string {
+  return getSearchHistory()
+    .map((item) => item.query.toLowerCase())
+    .sort()
+    .join("|");
 }
 
 export function HomeFeed() {
@@ -143,9 +156,7 @@ export function HomeFeed() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const [history, setHistory] = useState<SearchHistoryItem[]>([]);
   const [historyVersion, setHistoryVersion] = useState(0);
-  const [isPersonalized, setIsPersonalized] = useState(false);
 
   const requestIdRef = useRef(0);
   const loadingMoreRef = useRef(false);
@@ -155,6 +166,7 @@ export function HomeFeed() {
   const topicStatesRef = useRef<TopicState[]>([]);
   const generalBufferRef = useRef<YouTubeVideo[]>([]);
   const lastRecordedQueryRef = useRef("");
+  const lastHistorySigRef = useRef("");
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const serverOrder =
@@ -164,17 +176,35 @@ export function HomeFeed() {
       ? "viewCount"
       : "relevance";
 
-  // Keep search history list synced across components and tabs
+  // Reset filters and scroll to top when returning Home via the logo
   useEffect(() => {
-    const syncHistory = () => setHistory(getSearchHistory());
-    syncHistory();
-    window.addEventListener(SEARCH_HISTORY_EVENT, syncHistory);
-    window.addEventListener("storage", syncHistory);
-    return () => {
-      window.removeEventListener(SEARCH_HISTORY_EVENT, syncHistory);
-      window.removeEventListener("storage", syncHistory);
+    if (!refreshToken) return;
+    setFilter("all");
+    setCategory("0");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, [refreshToken]);
+
+  // Silently re-mix Home if the user deletes/clears history from the search overlay
+  useEffect(() => {
+    lastHistorySigRef.current = getHistorySignature();
+
+    const handleHistoryChange = () => {
+      const nextSig = getHistorySignature();
+      const prevSig = lastHistorySigRef.current;
+      lastHistorySigRef.current = nextSig;
+      // Ignore thumbnail-only updates so we never trigger an extra refetch
+      if (!query && category === "0" && prevSig !== nextSig) {
+        setHistoryVersion((v) => v + 1);
+      }
     };
-  }, []);
+
+    window.addEventListener(SEARCH_HISTORY_EVENT, handleHistoryChange);
+    window.addEventListener("storage", handleHistoryChange);
+    return () => {
+      window.removeEventListener(SEARCH_HISTORY_EVENT, handleHistoryChange);
+      window.removeEventListener("storage", handleHistoryChange);
+    };
+  }, [query, category]);
 
   // Record each new search query once (not on filter changes or pagination)
   useEffect(() => {
@@ -201,7 +231,9 @@ export function HomeFeed() {
         incoming = cached.videos;
         nextToken = cached.nextPageToken;
       } else {
-        const tokenParam = token ? `&pageToken=${encodeURIComponent(token)}` : "";
+        const tokenParam = token
+          ? `&pageToken=${encodeURIComponent(token)}`
+          : "";
         const res = await fetch(
           `/api/search?q=${encodeURIComponent(state.query)}&order=relevance${tokenParam}`,
           { cache: "no-store" }
@@ -213,7 +245,8 @@ export function HomeFeed() {
         const data = await res.json();
         incoming = Array.isArray(data.videos) ? data.videos : [];
         nextToken =
-          typeof data.nextPageToken === "string" && data.nextPageToken.length > 0
+          typeof data.nextPageToken === "string" &&
+          data.nextPageToken.length > 0
             ? data.nextPageToken
             : null;
         writeTopicCache(state.query, token, incoming, nextToken);
@@ -221,7 +254,8 @@ export function HomeFeed() {
 
       const existingInBuffer = new Set(state.buffer.map((v) => v.id));
       const fresh = incoming.filter(
-        (v) => v?.id && !videoIdsRef.current.has(v.id) && !existingInBuffer.has(v.id)
+        (v) =>
+          v?.id && !videoIdsRef.current.has(v.id) && !existingInBuffer.has(v.id)
       );
       state.buffer.push(...shuffleVideos(fresh));
 
@@ -241,7 +275,6 @@ export function HomeFeed() {
       const states = topicStatesRef.current;
       if (states.length === 0) return [];
 
-      // Only hit /api/search when a topic's local buffer runs low
       await Promise.all(
         states.map((state) => {
           const share = Math.max(4, Math.ceil(targetPersonalCount * state.weight));
@@ -255,13 +288,20 @@ export function HomeFeed() {
       const picked: YouTubeVideo[] = [];
       const pickedIds = new Set<string>();
 
-      // First pass: weighted share per topic
       for (const state of states) {
         const share = Math.max(1, Math.round(targetPersonalCount * state.weight));
         let taken = 0;
-        while (taken < share && state.buffer.length > 0 && picked.length < targetPersonalCount) {
+        while (
+          taken < share &&
+          state.buffer.length > 0 &&
+          picked.length < targetPersonalCount
+        ) {
           const candidate = state.buffer.shift();
-          if (candidate?.id && !videoIdsRef.current.has(candidate.id) && !pickedIds.has(candidate.id)) {
+          if (
+            candidate?.id &&
+            !videoIdsRef.current.has(candidate.id) &&
+            !pickedIds.has(candidate.id)
+          ) {
             pickedIds.add(candidate.id);
             picked.push(candidate);
             taken += 1;
@@ -269,11 +309,14 @@ export function HomeFeed() {
         }
       }
 
-      // Second pass: top up from whichever topic still has videos buffered
       for (const state of states) {
         while (state.buffer.length > 0 && picked.length < targetPersonalCount) {
           const candidate = state.buffer.shift();
-          if (candidate?.id && !videoIdsRef.current.has(candidate.id) && !pickedIds.has(candidate.id)) {
+          if (
+            candidate?.id &&
+            !videoIdsRef.current.has(candidate.id) &&
+            !pickedIds.has(candidate.id)
+          ) {
             pickedIds.add(candidate.id);
             picked.push(candidate);
           }
@@ -302,7 +345,6 @@ export function HomeFeed() {
     setLoadMoreError(null);
     setNextPageToken(null);
     setHasMore(false);
-    setIsPersonalized(false);
 
     try {
       if (query) {
@@ -327,8 +369,14 @@ export function HomeFeed() {
         }
         videoIdsRef.current = seen;
 
+        // Attach the top result's thumbnail to this search history row
+        if (unique[0]?.thumbnailUrl) {
+          updateSearchHistoryThumbnail(query, unique[0].thumbnailUrl);
+        }
+
         const token =
-          typeof data.nextPageToken === "string" && data.nextPageToken.length > 0
+          typeof data.nextPageToken === "string" &&
+          data.nextPageToken.length > 0
             ? data.nextPageToken
             : null;
 
@@ -341,7 +389,6 @@ export function HomeFeed() {
         setChannel(null);
         setChannelVideos([]);
 
-        // Personalize only on the "All" Home tab when search history exists
         const topics = category === "0" ? getWeightedSearchTopics(2) : [];
         if (topics.length > 0) {
           topicStatesRef.current = topics.map((t) => ({
@@ -359,18 +406,25 @@ export function HomeFeed() {
         ).then(async (res) => {
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || "Could not load videos.");
-          return Array.isArray(data.videos) ? (data.videos as YouTubeVideo[]) : [];
+          return Array.isArray(data.videos)
+            ? (data.videos as YouTubeVideo[])
+            : [];
         });
 
         const personalTarget = topics.length > 0 ? 20 : 0;
         const [generalIncoming, personalPicked] = await Promise.all([
           homePromise,
-          topics.length > 0 ? drawPersonalizedBatch(personalTarget) : Promise.resolve([]),
+          topics.length > 0
+            ? drawPersonalizedBatch(personalTarget)
+            : Promise.resolve([]),
         ]);
 
         if (reqId !== requestIdRef.current) return;
 
-        const generalTarget = personalPicked.length > 0 ? HOME_BATCH_SIZE - personalPicked.length : HOME_BATCH_SIZE;
+        const generalTarget =
+          personalPicked.length > 0
+            ? HOME_BATCH_SIZE - personalPicked.length
+            : HOME_BATCH_SIZE;
         const generalShuffled = shuffleVideos(generalIncoming);
         const personalIds = new Set(personalPicked.map((v) => v.id));
         const generalClean = generalShuffled.filter(
@@ -395,7 +449,6 @@ export function HomeFeed() {
         }
         videoIdsRef.current = seen;
 
-        setIsPersonalized(personalPicked.length > 0);
         setVideos(unique);
         setHasMore(unique.length > 0 && unique.length < MAX_HOME_VIDEOS);
       }
@@ -440,7 +493,8 @@ export function HomeFeed() {
         );
         const data = await res.json();
         if (reqId !== requestIdRef.current) return;
-        if (!res.ok) throw new Error(data.error || "Could not load more videos.");
+        if (!res.ok)
+          throw new Error(data.error || "Could not load more videos.");
 
         const incoming: YouTubeVideo[] = Array.isArray(data.videos)
           ? data.videos
@@ -480,9 +534,15 @@ export function HomeFeed() {
             { cache: "no-store" }
           ).then(async (res) => {
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || "Could not load more videos.");
-            const incoming = Array.isArray(data.videos) ? (data.videos as YouTubeVideo[]) : [];
-            const combined = [...generalBufferRef.current, ...shuffleVideos(incoming)];
+            if (!res.ok)
+              throw new Error(data.error || "Could not load more videos.");
+            const incoming = Array.isArray(data.videos)
+              ? (data.videos as YouTubeVideo[])
+              : [];
+            const combined = [
+              ...generalBufferRef.current,
+              ...shuffleVideos(incoming),
+            ];
             const slice = combined.slice(0, generalNeeded);
             generalBufferRef.current = combined.slice(generalNeeded);
             return slice;
@@ -491,7 +551,9 @@ export function HomeFeed() {
 
         const [generalSlice, personalSlice] = await Promise.all([
           generalPromise,
-          hasTopics ? drawPersonalizedBatch(personalTarget) : Promise.resolve([]),
+          hasTopics
+            ? drawPersonalizedBatch(personalTarget)
+            : Promise.resolve([]),
         ]);
 
         if (reqId !== requestIdRef.current) return;
@@ -534,7 +596,15 @@ export function HomeFeed() {
         setLoadingMore(false);
       }
     }
-  }, [loading, hasMore, query, nextPageToken, serverOrder, category, drawPersonalizedBatch]);
+  }, [
+    loading,
+    hasMore,
+    query,
+    nextPageToken,
+    serverOrder,
+    category,
+    drawPersonalizedBatch,
+  ]);
 
   // Dual trigger: IntersectionObserver + scroll position fallback
   useEffect(() => {
@@ -571,20 +641,6 @@ export function HomeFeed() {
     };
   }, [loading, loadingMore, hasMore, loadMoreError, query, filter, loadMore]);
 
-  function handleDeleteHistory(itemQuery: string) {
-    removeSearchHistoryItem(itemQuery);
-    if (!query && category === "0") {
-      setHistoryVersion((v) => v + 1);
-    }
-  }
-
-  function handleClearHistory() {
-    clearSearchHistory();
-    if (!query && category === "0") {
-      setHistoryVersion((v) => v + 1);
-    }
-  }
-
   const showChannelCard =
     Boolean(channel) && filter !== "videos" && filter !== "short";
 
@@ -602,9 +658,9 @@ export function HomeFeed() {
   const canPaginate = !(query && filter === "channels");
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 sm:space-y-5">
       {/* Category chips (Home) or Filter chips (Search) */}
-      <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 sm:px-0">
+      <div className="no-scrollbar flex items-center gap-2 overflow-x-auto overscroll-x-contain px-3 pb-0.5 sm:px-0">
         {query ? (
           <>
             {SEARCH_FILTERS.map((opt) => (
@@ -612,7 +668,7 @@ export function HomeFeed() {
                 key={opt.id}
                 type="button"
                 onClick={() => setFilter(opt.id)}
-                className={`shrink-0 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+                className={`min-h-[34px] shrink-0 touch-manipulation rounded-lg px-3.5 py-1.5 text-xs font-medium transition active:scale-95 ${
                   filter === opt.id
                     ? "bg-white text-black"
                     : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
@@ -627,7 +683,7 @@ export function HomeFeed() {
                 setFilter("all");
                 router.push("/");
               }}
-              className="ml-auto shrink-0 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+              className="ml-auto min-h-[34px] shrink-0 touch-manipulation rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 transition active:scale-95 hover:bg-zinc-800"
             >
               Clear search
             </button>
@@ -638,8 +694,13 @@ export function HomeFeed() {
               <button
                 key={cat.id}
                 type="button"
-                onClick={() => setCategory(cat.id)}
-                className={`shrink-0 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+                onClick={() => {
+                  setCategory(cat.id);
+                  if (window.scrollY > 240) {
+                    window.scrollTo({ top: 0, behavior: "smooth" });
+                  }
+                }}
+                className={`min-h-[34px] shrink-0 touch-manipulation rounded-lg px-3.5 py-1.5 text-xs font-medium transition active:scale-95 ${
                   category === cat.id
                     ? "bg-white text-black"
                     : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
@@ -651,57 +712,13 @@ export function HomeFeed() {
             <button
               type="button"
               onClick={loadFeed}
-              className="ml-auto shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              className="ml-auto min-h-[34px] shrink-0 touch-manipulation rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition active:scale-95 hover:bg-zinc-800"
             >
               ↻ Refresh mix
             </button>
           </>
         )}
       </div>
-
-      {/* Compact search history strip on Home (click to search, × to delete) */}
-      {!query && history.length > 0 && (
-        <div className="no-scrollbar flex items-center gap-2 overflow-x-auto px-3 text-xs sm:px-0">
-          <span className="shrink-0 text-[11px] text-zinc-400">
-            {isPersonalized && category === "0"
-              ? "Recent searches (shaping Home):"
-              : "Recent searches:"}
-          </span>
-          {history.slice(0, 10).map((item) => (
-            <div
-              key={item.query.toLowerCase()}
-              className="flex shrink-0 items-center rounded-full border border-zinc-800 bg-zinc-900/90 pl-3 pr-1.5 py-1 text-zinc-200 transition hover:border-zinc-700"
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  router.push(`/?q=${encodeURIComponent(item.query)}`)
-                }
-                className="max-w-[160px] truncate pr-1.5 text-[11px] font-medium hover:text-white"
-                title={`Search "${item.query}" (${item.count}x)`}
-              >
-                {item.query}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeleteHistory(item.query)}
-                aria-label={`Delete "${item.query}" from search history`}
-                title={`Delete "${item.query}"`}
-                className="flex h-4 w-4 items-center justify-center rounded-full text-zinc-400 transition hover:bg-zinc-700 hover:text-white"
-              >
-                ×
-              </button>
-            </div>
-          ))}
-          <button
-            type="button"
-            onClick={handleClearHistory}
-            className="ml-1 shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300"
-          >
-            Clear all
-          </button>
-        </div>
-      )}
 
       {/* Error */}
       {error && (
@@ -710,7 +727,7 @@ export function HomeFeed() {
           <button
             type="button"
             onClick={loadFeed}
-            className="rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-black"
+            className="min-h-[36px] touch-manipulation rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-black transition active:scale-95"
           >
             Retry
           </button>
@@ -724,7 +741,7 @@ export function HomeFeed() {
 
       {/* Loading skeletons */}
       {loading && (
-        <div className="grid grid-cols-1 gap-x-4 gap-y-7 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 sm:gap-y-7 lg:grid-cols-3">
           {Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="animate-pulse space-y-2.5">
               <div className="aspect-video bg-zinc-800 sm:rounded-xl" />
@@ -760,7 +777,7 @@ export function HomeFeed() {
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-x-4 gap-y-7 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-x-4 gap-y-6 sm:grid-cols-2 sm:gap-y-7 lg:grid-cols-3">
             {visibleVideos.map((video) => (
               <VideoCard key={video.id} video={video} />
             ))}
@@ -769,7 +786,7 @@ export function HomeFeed() {
 
       {/* Infinite scroll sentinel & manual fallback */}
       {!loading && canPaginate && videos.length > 0 && (
-        <div className="flex flex-col items-center gap-3 py-6">
+        <div className="flex flex-col items-center gap-3 py-6 pb-10">
           <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
 
           {loadingMore && (
@@ -783,7 +800,7 @@ export function HomeFeed() {
             <button
               type="button"
               onClick={loadMore}
-              className="rounded-full border border-zinc-700 bg-zinc-900 px-4 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
+              className="min-h-[38px] touch-manipulation rounded-full border border-zinc-700 bg-zinc-900 px-5 py-2 text-xs font-medium text-zinc-200 transition active:scale-95 hover:bg-zinc-800"
             >
               Load more videos ({visibleVideos.length} loaded)
             </button>
@@ -795,7 +812,7 @@ export function HomeFeed() {
               <button
                 type="button"
                 onClick={loadMore}
-                className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black"
+                className="min-h-[34px] touch-manipulation rounded-full bg-white px-3.5 py-1 text-xs font-semibold text-black transition active:scale-95"
               >
                 Retry
               </button>
