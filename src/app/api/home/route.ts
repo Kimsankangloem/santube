@@ -56,7 +56,6 @@ export async function GET(request: NextRequest) {
       pickedTopics.map((topic) =>
         yt.search(topic, {
           type: "video",
-          sort_by: Math.random() > 0.5 ? "relevance" : "upload_date",
         })
       )
     );
