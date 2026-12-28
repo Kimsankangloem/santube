@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   CATEGORIES,
@@ -27,6 +27,8 @@ const SEARCH_FILTERS: { id: SearchFilter; label: string }[] = [
   { id: "short", label: "Under 4 min" },
 ];
 
+const MAX_HOME_VIDEOS = 600;
+
 export function HomeFeed() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -38,15 +40,40 @@ export function HomeFeed() {
   const [channel, setChannel] = useState<YouTubeChannel | null>(null);
   const [channelVideos, setChannelVideos] = useState<YouTubeVideo[]>([]);
   const [videos, setVideos] = useState<YouTubeVideo[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+
+  const requestIdRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const videoIdsRef = useRef<Set<string>>(new Set());
+  const homeEmptyStreakRef = useRef(0);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const serverOrder =
-    filter === "date" ? "date" : filter === "viewCount" ? "viewCount" : "relevance";
+    filter === "date"
+      ? "date"
+      : filter === "viewCount"
+      ? "viewCount"
+      : "relevance";
 
   const loadFeed = useCallback(async () => {
+    requestIdRef.current += 1;
+    const reqId = requestIdRef.current;
+
+    loadingMoreRef.current = false;
+    homeEmptyStreakRef.current = 0;
+    videoIdsRef.current = new Set();
+
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
+    setLoadMoreError(null);
+    setNextPageToken(null);
+    setHasMore(false);
 
     try {
       if (query) {
@@ -54,10 +81,32 @@ export function HomeFeed() {
           `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(serverOrder)}`
         );
         const data = await res.json();
+        if (reqId !== requestIdRef.current) return;
         if (!res.ok) throw new Error(data.error || "Search failed.");
+
+        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
+          ? data.videos
+          : [];
+        const seen = new Set<string>();
+        const unique: YouTubeVideo[] = [];
+        for (const v of incoming) {
+          if (v?.id && !seen.has(v.id)) {
+            seen.add(v.id);
+            unique.push(v);
+          }
+        }
+        videoIdsRef.current = seen;
+
+        const token =
+          typeof data.nextPageToken === "string" && data.nextPageToken.length > 0
+            ? data.nextPageToken
+            : null;
+
         setChannel(data.channel || null);
         setChannelVideos(data.channelVideos || []);
-        setVideos(data.videos || []);
+        setVideos(unique);
+        setNextPageToken(token);
+        setHasMore(Boolean(token));
       } else {
         setChannel(null);
         setChannelVideos([]);
@@ -66,16 +115,37 @@ export function HomeFeed() {
           { cache: "no-store" }
         );
         const data = await res.json();
+        if (reqId !== requestIdRef.current) return;
         if (!res.ok) throw new Error(data.error || "Could not load videos.");
-        setVideos(data.videos || []);
+
+        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
+          ? data.videos
+          : [];
+        const seen = new Set<string>();
+        const unique: YouTubeVideo[] = [];
+        for (const v of incoming) {
+          if (v?.id && !seen.has(v.id)) {
+            seen.add(v.id);
+            unique.push(v);
+          }
+        }
+        videoIdsRef.current = seen;
+
+        setVideos(unique);
+        setHasMore(unique.length > 0 && unique.length < MAX_HOME_VIDEOS);
       }
     } catch (err) {
+      if (reqId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : "Something went wrong.");
       setVideos([]);
       setChannel(null);
       setChannelVideos([]);
+      setNextPageToken(null);
+      setHasMore(false);
     } finally {
-      setLoading(false);
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [query, category, serverOrder]);
 
@@ -83,10 +153,120 @@ export function HomeFeed() {
     loadFeed();
   }, [loadFeed, refreshToken]);
 
+  const loadMore = useCallback(async () => {
+    if (loading || loadingMoreRef.current || !hasMore) return;
+    if (query && !nextPageToken) {
+      setHasMore(false);
+      return;
+    }
+
+    const reqId = requestIdRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+
+    try {
+      if (query) {
+        const res = await fetch(
+          `/api/search?q=${encodeURIComponent(query)}&order=${encodeURIComponent(
+            serverOrder
+          )}&pageToken=${encodeURIComponent(nextPageToken || "")}`
+        );
+        const data = await res.json();
+        if (reqId !== requestIdRef.current) return;
+        if (!res.ok) throw new Error(data.error || "Could not load more videos.");
+
+        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
+          ? data.videos
+          : [];
+        const fresh: YouTubeVideo[] = [];
+        for (const v of incoming) {
+          if (v?.id && !videoIdsRef.current.has(v.id)) {
+            videoIdsRef.current.add(v.id);
+            fresh.push(v);
+          }
+        }
+        if (fresh.length > 0) {
+          setVideos((prev) => [...prev, ...fresh]);
+        }
+
+        const nextToken =
+          typeof data.nextPageToken === "string" &&
+          data.nextPageToken.length > 0 &&
+          data.nextPageToken !== nextPageToken
+            ? data.nextPageToken
+            : null;
+        setNextPageToken(nextToken);
+        setHasMore(Boolean(nextToken));
+      } else {
+        const res = await fetch(
+          `/api/home?category=${encodeURIComponent(category)}&ts=${Date.now()}`,
+          { cache: "no-store" }
+        );
+        const data = await res.json();
+        if (reqId !== requestIdRef.current) return;
+        if (!res.ok) throw new Error(data.error || "Could not load more videos.");
+
+        const incoming: YouTubeVideo[] = Array.isArray(data.videos)
+          ? data.videos
+          : [];
+        const fresh: YouTubeVideo[] = [];
+        for (const v of incoming) {
+          if (v?.id && !videoIdsRef.current.has(v.id)) {
+            videoIdsRef.current.add(v.id);
+            fresh.push(v);
+          }
+        }
+
+        if (fresh.length > 0) {
+          homeEmptyStreakRef.current = 0;
+          setVideos((prev) => [...prev, ...fresh]);
+        } else {
+          homeEmptyStreakRef.current += 1;
+        }
+
+        if (
+          videoIdsRef.current.size >= MAX_HOME_VIDEOS ||
+          homeEmptyStreakRef.current >= 3
+        ) {
+          setHasMore(false);
+        }
+      }
+    } catch (err) {
+      if (reqId !== requestIdRef.current) return;
+      setLoadMoreError(
+        err instanceof Error ? err.message : "Could not load more videos."
+      );
+    } finally {
+      if (reqId === requestIdRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [loading, hasMore, query, nextPageToken, serverOrder, category]);
+
+  // Automatically fetch the next batch as the user approaches the bottom
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    if (loading || loadingMore || !hasMore || loadMoreError) return;
+    if (query && filter === "channels") return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          loadMore();
+        }
+      },
+      { rootMargin: "600px 0px" }
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [loading, loadingMore, hasMore, loadMoreError, query, filter, loadMore]);
+
   const showChannelCard =
-    Boolean(channel) &&
-    filter !== "videos" &&
-    filter !== "short";
+    Boolean(channel) && filter !== "videos" && filter !== "short";
 
   const visibleVideos = useMemo(() => {
     if (!query) return videos;
@@ -98,6 +278,8 @@ export function HomeFeed() {
     }
     return videos;
   }, [query, filter, videos]);
+
+  const canPaginate = !(query && filter === "channels");
 
   return (
     <div className="space-y-5">
@@ -205,7 +387,8 @@ export function HomeFeed() {
         )}
 
       {/* Results: YouTube-style list on desktop search, grid on Home */}
-      {!loading && visibleVideos.length > 0 &&
+      {!loading &&
+        visibleVideos.length > 0 &&
         (query ? (
           <div className="flex flex-col gap-5 sm:gap-4">
             {visibleVideos.map((video) => (
@@ -219,6 +402,39 @@ export function HomeFeed() {
             ))}
           </div>
         ))}
+
+      {/* Infinite scroll sentinel & status */}
+      {!loading && canPaginate && videos.length > 0 && (
+        <div className="flex flex-col items-center gap-3 py-4">
+          <div ref={sentinelRef} className="h-4 w-full" aria-hidden="true" />
+
+          {loadingMore && (
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <span className="h-4 w-4 animate-spin rounded-full border-2 border-zinc-600 border-t-white" />
+              <span>Loading more videos…</span>
+            </div>
+          )}
+
+          {loadMoreError && (
+            <div className="flex flex-wrap items-center justify-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/80 px-4 py-2.5 text-xs text-zinc-300">
+              <span>{loadMoreError}</span>
+              <button
+                type="button"
+                onClick={loadMore}
+                className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!hasMore && !loadingMore && !loadMoreError && (
+            <p className="text-xs text-zinc-500">
+              You&apos;ve reached the end ({visibleVideos.length} videos loaded).
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
