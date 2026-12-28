@@ -122,11 +122,20 @@ export function formatDateLabel(isoOrText: string): string {
 
 export function buildEmbedUrl(
   videoId: string,
-  mode: "nocookie" | "standard" = "nocookie"
+  mode: "nocookie" | "standard" = "standard",
+  autoplay = true
 ): string {
   const host =
     mode === "standard"
       ? "https://www.youtube.com"
       : "https://www.youtube-nocookie.com";
-  return `${host}/embed/${videoId}?rel=0&playsinline=1`;
+  const params = new URLSearchParams({
+    rel: "0",
+    playsinline: "1",
+    enablejsapi: "1",
+  });
+  if (autoplay) {
+    params.set("autoplay", "1");
+  }
+  return `${host}/embed/${videoId}?${params.toString()}`;
 }
