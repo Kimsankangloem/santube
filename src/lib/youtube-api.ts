@@ -2,9 +2,34 @@ import type { YouTubeChannel, YouTubeVideo } from "./youtube";
 
 const YT_API_BASE = "https://www.googleapis.com/youtube/v3";
 
-// Small in-memory cache to protect your daily search.list quota on repeated queries
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const responseCache = new Map<string, { expiresAt: number; data: unknown }>();
+
+interface CacheEntry {
+  expiresAt: number;
+  data: unknown;
+}
+
+interface SearchResult {
+  channel: YouTubeChannel | null;
+  channelVideos: YouTubeVideo[];
+  videos: YouTubeVideo[];
+  nextPageToken: string | null;
+}
+
+interface ChannelResult {
+  channel: YouTubeChannel;
+  videos: YouTubeVideo[];
+  streams: YouTubeVideo[];
+}
+
+interface WatchResult {
+  video: YouTubeVideo | null;
+  channel: YouTubeChannel | null;
+  related: YouTubeVideo[];
+  blockedReason: "age" | null;
+}
+
+const responseCache = new Map<string, CacheEntry>();
 
 function getCached<T>(key: string): T | null {
   const entry = responseCache.get(key);
@@ -16,12 +41,12 @@ function getCached<T>(key: string): T | null {
   return entry.data as T;
 }
 
-function setCached(key: string, data: unknown) {
-  if (responseCache.size > 150) {
+function setCached(key: string, data: unknown, ttlMs = CACHE_TTL_MS) {
+  if (responseCache.size > 200) {
     const firstKey = responseCache.keys().next().value;
     if (firstKey) responseCache.delete(firstKey);
   }
-  responseCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, data });
+  responseCache.set(key, { expiresAt: Date.now() + ttlMs, data });
 }
 
 export function getYouTubeApiKey(): string {
@@ -34,7 +59,8 @@ export function hasYouTubeApiKey(): boolean {
 
 async function ytFetch<T>(
   endpoint: string,
-  params: Record<string, string>
+  params: Record<string, string>,
+  revalidateSec = 300
 ): Promise<T> {
   const key = getYouTubeApiKey();
   if (!key) {
@@ -47,7 +73,12 @@ async function ytFetch<T>(
   }
   url.searchParams.set("key", key);
 
-  const res = await fetch(url.toString(), { cache: "no-store" });
+  const fetchOptions: RequestInit =
+    revalidateSec > 0
+      ? { next: { revalidate: revalidateSec } }
+      : { cache: "no-store" };
+
+  const res = await fetch(url.toString(), fetchOptions);
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
@@ -99,7 +130,6 @@ function mapApiVideo(
   const stats = item.statistics || {};
   const status = item.status || {};
 
-  // Filter out age-restricted videos
   if (contentDetails?.contentRating?.ytRating === "ytAgeRestricted") {
     return null;
   }
@@ -155,19 +185,21 @@ function mapApiChannel(item: any): {
   };
 }
 
-async function fetchChannelAvatarMap(
-  channelIds: string[]
-) {
+async function fetchChannelAvatarMap(channelIds: string[]) {
   const unique = Array.from(new Set(channelIds.filter(Boolean))).slice(0, 50);
   const map = new Map<string, string>();
   if (unique.length === 0) return map;
 
   try {
-    const data = await ytFetch<any>("channels", {
-      part: "snippet",
-      id: unique.join(","),
-      maxResults: "50",
-    });
+    const data = await ytFetch<any>(
+      "channels",
+      {
+        part: "snippet",
+        id: unique.join(","),
+        maxResults: "50",
+      },
+      1800
+    );
     for (const item of data.items || []) {
       const url = pickThumbnail(item.snippet?.thumbnails);
       if (item.id && url) map.set(item.id, url);
@@ -180,23 +212,38 @@ async function fetchChannelAvatarMap(
 
 async function hydrateVideosByIds(
   ids: string[],
-  onlyEmbeddable = false
+  onlyEmbeddable = false,
+  knownAvatars?: Map<string, string>
 ): Promise<YouTubeVideo[]> {
   const unique = Array.from(
     new Set(ids.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)))
   ).slice(0, 50);
   if (unique.length === 0) return [];
 
-  const data = await ytFetch<any>("videos", {
-    part: "snippet,contentDetails,statistics,status,liveStreamingDetails",
-    id: unique.join(","),
-    maxResults: "50",
-  });
+  const data = await ytFetch<any>(
+    "videos",
+    {
+      part: "snippet,contentDetails,statistics,status,liveStreamingDetails",
+      id: unique.join(","),
+      maxResults: "50",
+    },
+    300
+  );
 
   const rawItems: any[] = Array.isArray(data.items) ? data.items : [];
-  const avatarMap = await fetchChannelAvatarMap(
-    rawItems.map((i) => i?.snippet?.channelId || "")
-  );
+  const avatarMap = new Map<string, string>();
+  if (knownAvatars) {
+    knownAvatars.forEach((url, id) => avatarMap.set(id, url));
+  }
+
+  const missingAvatarIds = rawItems
+    .map((i) => i?.snippet?.channelId || "")
+    .filter((id) => Boolean(id) && !avatarMap.has(id));
+
+  if (missingAvatarIds.length > 0) {
+    const fetched = await fetchChannelAvatarMap(missingAvatarIds);
+    fetched.forEach((url, id) => avatarMap.set(id, url));
+  }
 
   const byId = new Map<string, YouTubeVideo>();
   for (const item of rawItems) {
@@ -206,7 +253,6 @@ async function hydrateVideosByIds(
     byId.set(mapped.id, mapped);
   }
 
-  // Preserve original order
   return unique
     .map((id) => byId.get(id))
     .filter((v): v is YouTubeVideo => Boolean(v));
@@ -214,20 +260,25 @@ async function hydrateVideosByIds(
 
 async function fetchPlaylistVideos(
   playlistId: string,
-  maxResults = 16
+  maxResults = 16,
+  knownAvatars?: Map<string, string>
 ): Promise<YouTubeVideo[]> {
   if (!playlistId) return [];
-  const pl = await ytFetch<any>("playlistItems", {
-    part: "contentDetails",
-    playlistId,
-    maxResults: String(Math.min(50, maxResults)),
-  });
+  const pl = await ytFetch<any>(
+    "playlistItems",
+    {
+      part: "contentDetails",
+      playlistId,
+      maxResults: String(Math.min(50, maxResults)),
+    },
+    300
+  );
 
   const ids: string[] = (pl.items || [])
     .map((i: any) => i?.contentDetails?.videoId || "")
     .filter(Boolean);
 
-  return hydrateVideosByIds(ids, false);
+  return hydrateVideosByIds(ids, false, knownAvatars);
 }
 
 const HOME_REGIONS = [
@@ -263,10 +314,6 @@ function shuffle<T>(arr: T[]): T[] {
   return copy;
 }
 
-/**
- * Home feed via videos.list (chart=mostPopular).
- * Uses ONLY 1-2 units from the 10,000/day general pool and ZERO search.list quota!
- */
 export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
   const regions = shuffle(HOME_REGIONS).slice(0, 2);
   const requests = regions.map((regionCode) => {
@@ -279,7 +326,7 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
     if (category && category !== "0") {
       params.videoCategoryId = category;
     }
-    return ytFetch<any>("videos", params);
+    return ytFetch<any>("videos", params, 180);
   });
 
   const settled = await Promise.allSettled(requests);
@@ -291,26 +338,25 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
   }
 
   if (rawItems.length === 0) {
-    // Some categories aren't available in every region; fall back to US all-categories
-    const fallback = await ytFetch<any>("videos", {
-      part: "snippet,contentDetails,statistics,status",
-      chart: "mostPopular",
-      regionCode: "US",
-      maxResults: "50",
-    });
+    const fallback = await ytFetch<any>(
+      "videos",
+      {
+        part: "snippet,contentDetails,statistics,status",
+        chart: "mostPopular",
+        regionCode: "US",
+        maxResults: "50",
+      },
+      180
+    );
     rawItems.push(...(fallback.items || []));
   }
 
-  const avatarMap = await fetchChannelAvatarMap(
-    rawItems.map((i) => i?.snippet?.channelId || "")
-  );
-
   const seen = new Set<string>();
   const channelCounts = new Map<string, number>();
-  const videos: YouTubeVideo[] = [];
+  const candidates: YouTubeVideo[] = [];
 
   for (const item of rawItems) {
-    const mapped = mapApiVideo(item, avatarMap);
+    const mapped = mapApiVideo(item);
     if (!mapped || !mapped.embeddable || seen.has(mapped.id)) continue;
 
     const chKey = mapped.channelId || mapped.channelTitle;
@@ -319,33 +365,28 @@ export async function fetchApiHome(category: string): Promise<YouTubeVideo[]> {
 
     seen.add(mapped.id);
     channelCounts.set(chKey, count + 1);
-    videos.push(mapped);
+    candidates.push(mapped);
   }
 
-  return shuffle(videos).slice(0, 36);
+  const selected = shuffle(candidates).slice(0, 36);
+  const avatarMap = await fetchChannelAvatarMap(
+    selected.map((v) => v.channelId)
+  );
+  for (const v of selected) {
+    const avatar = avatarMap.get(v.channelId);
+    if (avatar) v.channelAvatar = avatar;
+  }
+
+  return selected;
 }
 
-/**
- * Paginated Search via official YouTube Data API v3.
- * Fetches up to 50 videos per page (up to ~500 total via nextPageToken).
- */
 export async function fetchApiSearch(
   query: string,
   order: "relevance" | "date" | "viewCount",
   pageToken = ""
-): Promise<{
-  channel: YouTubeChannel | null;
-  channelVideos: YouTubeVideo[];
-  videos: YouTubeVideo[];
-  nextPageToken: string | null;
-}> {
+): Promise<SearchResult> {
   const cacheKey = `search:${query.toLowerCase()}:${order}:${pageToken}`;
-  const cached = getCached<{
-    channel: YouTubeChannel | null;
-    channelVideos: YouTubeVideo[];
-    videos: YouTubeVideo[];
-    nextPageToken: string | null;
-  }>(cacheKey);
+  const cached = getCached<SearchResult>(cacheKey);
   if (cached) return cached;
 
   const isFirstPage = !pageToken;
@@ -361,7 +402,7 @@ export async function fetchApiSearch(
     searchParams.pageToken = pageToken;
   }
 
-  const searchData = await ytFetch<any>("search", searchParams);
+  const searchData = await ytFetch<any>("search", searchParams, 300);
   const items: any[] = Array.isArray(searchData.items) ? searchData.items : [];
   const firstChannelItem = isFirstPage
     ? items.find((i) => i?.id?.kind === "youtube#channel" && i?.id?.channelId)
@@ -391,7 +432,7 @@ export async function fetchApiSearch(
       ? searchData.nextPageToken
       : null;
 
-  const output = {
+  const output: SearchResult = {
     channel,
     channelVideos,
     videos: hydratedVideos,
@@ -401,38 +442,39 @@ export async function fetchApiSearch(
   return output;
 }
 
-/**
- * Channel page via channels.list + playlistItems.list + videos.list.
- * Uses ZERO search.list calls!
- */
-export async function fetchApiChannel(channelId: string): Promise<{
-  channel: YouTubeChannel;
-  videos: YouTubeVideo[];
-  streams: YouTubeVideo[];
-}> {
+export async function fetchApiChannel(channelId: string): Promise<ChannelResult> {
   const cacheKey = `channel:${channelId}`;
-  const cached = getCached<{
-    channel: YouTubeChannel;
-    videos: YouTubeVideo[];
-    streams: YouTubeVideo[];
-  }>(cacheKey);
+  const cached = getCached<ChannelResult>(cacheKey);
   if (cached) return cached;
 
-  const chData = await ytFetch<any>("channels", {
-    part: "snippet,statistics,contentDetails",
-    id: channelId,
-  });
+  const chData = await ytFetch<any>(
+    "channels",
+    {
+      part: "snippet,statistics,contentDetails",
+      id: channelId,
+    },
+    600
+  );
 
   const parsed = mapApiChannel(chData.items?.[0]);
   if (!parsed) {
     throw new Error("Channel not found.");
   }
 
-  const uploads = await fetchPlaylistVideos(parsed.uploadsPlaylistId, 24);
+  const knownAvatars = new Map<string, string>();
+  if (parsed.channel.id && parsed.channel.avatarUrl) {
+    knownAvatars.set(parsed.channel.id, parsed.channel.avatarUrl);
+  }
+
+  const uploads = await fetchPlaylistVideos(
+    parsed.uploadsPlaylistId,
+    24,
+    knownAvatars
+  );
   const streams = uploads.filter((v) => v.isLive);
   const videos = uploads.filter((v) => !v.isLive);
 
-  const result = {
+  const result: ChannelResult = {
     channel: parsed.channel,
     videos: videos.length > 0 ? videos : uploads,
     streams,
@@ -441,20 +483,19 @@ export async function fetchApiChannel(channelId: string): Promise<{
   return result;
 }
 
-/**
- * Watch page details via videos.list + channels.list + creator's uploads playlist.
- * Uses ZERO search.list calls!
- */
-export async function fetchApiWatch(videoId: string): Promise<{
-  video: YouTubeVideo | null;
-  channel: YouTubeChannel | null;
-  related: YouTubeVideo[];
-  blockedReason: "age" | null;
-}> {
-  const data = await ytFetch<any>("videos", {
-    part: "snippet,contentDetails,statistics,status,liveStreamingDetails",
-    id: videoId,
-  });
+export async function fetchApiWatch(videoId: string): Promise<WatchResult> {
+  const cacheKey = `watch:${videoId}`;
+  const cached = getCached<WatchResult>(cacheKey);
+  if (cached) return cached;
+
+  const data = await ytFetch<any>(
+    "videos",
+    {
+      part: "snippet,contentDetails,statistics,status,liveStreamingDetails",
+      id: videoId,
+    },
+    300
+  );
 
   const item = data.items?.[0];
   if (!item) {
@@ -468,29 +509,43 @@ export async function fetchApiWatch(videoId: string): Promise<{
   const channelId = item.snippet?.channelId || "";
   let channel: YouTubeChannel | null = null;
   let related: YouTubeVideo[] = [];
+  const knownAvatars = new Map<string, string>();
 
   if (channelId) {
     try {
-      const chData = await ytFetch<any>("channels", {
-        part: "snippet,statistics,contentDetails",
-        id: channelId,
-      });
+      const chData = await ytFetch<any>(
+        "channels",
+        {
+          part: "snippet,statistics,contentDetails",
+          id: channelId,
+        },
+        600
+      );
       const parsed = mapApiChannel(chData.items?.[0]);
       if (parsed) {
         channel = parsed.channel;
-        const uploads = await fetchPlaylistVideos(parsed.uploadsPlaylistId, 21);
-        related = uploads.filter((v) => v.id !== videoId).slice(0, 20);
+        if (channel.id && channel.avatarUrl) {
+          knownAvatars.set(channel.id, channel.avatarUrl);
+        }
+        const uploads = await fetchPlaylistVideos(
+          parsed.uploadsPlaylistId,
+          16,
+          knownAvatars
+        );
+        related = uploads.filter((v) => v.id !== videoId).slice(0, 15);
       }
     } catch {
       // Optional channel + related sidebar
     }
   }
 
-  const avatarMap = new Map<string, string>();
-  if (channel?.id && channel.avatarUrl) {
-    avatarMap.set(channel.id, channel.avatarUrl);
-  }
-
-  const video = mapApiVideo(item, avatarMap);
-  return { video, channel, related, blockedReason: null };
+  const video = mapApiVideo(item, knownAvatars);
+  const result: WatchResult = {
+    video,
+    channel,
+    related,
+    blockedReason: null,
+  };
+  setCached(cacheKey, result);
+  return result;
 }
