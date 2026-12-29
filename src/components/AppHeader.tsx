@@ -24,6 +24,7 @@ export function AppHeader() {
   const pathname = usePathname();
   const params = useSearchParams();
   const urlQuery = params.get("q") || "";
+  const isWatchMobileHidden = pathname === "/watch";
 
   const [query, setQuery] = useState(urlQuery);
   const [history, setHistory] = useState<SearchHistoryItem[]>([]);
@@ -37,6 +38,13 @@ export function AppHeader() {
   useEffect(() => {
     setQuery(urlQuery);
   }, [urlQuery]);
+
+  // Close mobile search screen if navigating into /watch
+  useEffect(() => {
+    if (isWatchMobileHidden) {
+      setMobileOpen(false);
+    }
+  }, [isWatchMobileHidden]);
 
   // Sync saved search history across HomeFeed, dropdown, and other tabs
   useEffect(() => {
@@ -146,7 +154,6 @@ export function AppHeader() {
 
   function openMobileSearch() {
     setMobileOpen(true);
-    // Focus synchronously inside the tap gesture so iOS Safari pops the keyboard immediately
     mobileInputRef.current?.focus();
   }
 
@@ -298,7 +305,11 @@ export function AppHeader() {
 
   return (
     <>
-      <header className="sticky top-0 z-40 border-b border-zinc-800/80 bg-[#0f0f0f]/95 pt-[env(safe-area-inset-top)] backdrop-blur">
+      <header
+        className={`sticky top-0 z-40 border-b border-zinc-800/80 bg-[#0f0f0f]/95 pt-[env(safe-area-inset-top)] backdrop-blur ${
+          isWatchMobileHidden ? "hidden sm:block" : ""
+        }`}
+      >
         <div className="mx-auto flex h-14 max-w-7xl items-center gap-2.5 px-3 sm:gap-3 sm:px-5">
           {/* Clickable logo returns Home from any page */}
           <Link
@@ -474,7 +485,10 @@ export function AppHeader() {
             </svg>
           </button>
 
-          <form onSubmit={handleSubmit} className="relative flex min-w-0 flex-1 items-center">
+          <form
+            onSubmit={handleSubmit}
+            className="relative flex min-w-0 flex-1 items-center"
+          >
             <input
               ref={mobileInputRef}
               type="search"
