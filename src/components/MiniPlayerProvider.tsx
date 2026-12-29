@@ -181,7 +181,6 @@ function buildEmbedUrl(
     rel: "0",
     controls: nativeControls ? "1" : "0",
     iv_load_policy: "3",
-    modestbranding: "1",
     enablejsapi: "1",
     origin: typeof window !== "undefined" ? window.location.origin : "",
   });
@@ -219,6 +218,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const [hasStarted, setHasStarted] = useState(false);
   const [isEnded, setIsEnded] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [autoMuted, setAutoMuted] = useState(false);
   const [currentSec, setCurrentSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
   const [progressPct, setProgressPct] = useState(0);
@@ -248,6 +248,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const lastNonWatchUrlRef = useRef("");
   const pendingUnregisterTimerRef = useRef<number | null>(null);
   const autoplayCheckTimerRef = useRef<number | null>(null);
+  const autoPlayRetryTimerRef = useRef<number | null>(null);
   const autoHideTimerRef = useRef<number | null>(null);
   const tapTimerRef = useRef<number | null>(null);
   const seekBadgeTimerRef = useRef<number | null>(null);
@@ -255,6 +256,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const shouldPopMiniRef = useRef(false);
   const userMutedRef = useRef(false);
+  const autoMutedRef = useRef(false);
+  const mutedFallbackTriedRef = useRef(false);
   const scrubbingRef = useRef(false);
   const scrubTargetSecRef = useRef(0);
   const mountedVideoIdRef = useRef<string | null>(null);
@@ -325,7 +328,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     nativeControlsRef.current = nativeControls;
   }, [nativeControls]);
 
-  // Track mobile viewport cleanly so docked player pins fixed on phones
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 639px)");
     const update = () => setIsMobileViewport(mq.matches);
@@ -357,10 +359,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     document.addEventListener("fullscreenchange", handleFsChange);
     document.addEventListener("webkitfullscreenchange", handleFsChange);
 
-    // Pre-warm YouTube IFrame API early so first open is snappy
     const timer = window.setTimeout(() => {
       loadYouTubeIframeApi().catch(() => {
-        // Non-fatal; will retry on video open
+        // Non-fatal; retries on video open
       });
     }, 600);
 
@@ -371,7 +372,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Prefetch next Up Next route so pressing Next / Autoplay is nearly instant
   const nextVideoId = video?.nextVideoId || null;
   useEffect(() => {
     if (!nextVideoId) return;
@@ -400,24 +400,63 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }, CONTROLS_HIDE_DELAY_MS);
   }, [clearAutoHideTimer]);
 
-  const startAutoplayCheck = useCallback(() => {
+  const clearAutoplayTimers = useCallback(() => {
     if (autoplayCheckTimerRef.current !== null) {
       window.clearTimeout(autoplayCheckTimerRef.current);
+      autoplayCheckTimerRef.current = null;
     }
+    if (autoPlayRetryTimerRef.current !== null) {
+      window.clearTimeout(autoPlayRetryTimerRef.current);
+      autoPlayRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const startAutoplayCheck = useCallback(() => {
+    clearAutoplayTimers();
+
     autoplayCheckTimerRef.current = window.setTimeout(() => {
       autoplayCheckTimerRef.current = null;
-      if (hasStartedRef.current || !playerRef.current) return;
+      const player = playerRef.current;
+      if (hasStartedRef.current || !player) return;
       if (pipWindowRef.current && !pipWindowRef.current.closed) return;
+
       try {
-        const state = playerRef.current.getPlayerState();
-        if (state !== 1 && state !== 3) {
-          setNeedsDirectTap(true);
+        const state = player.getPlayerState();
+        if (state === 1 || state === 3) return;
+
+        // Strict mobile browsers block unmuted autoplay after async page loads.
+        // Fall back to muted autoplay automatically so the video starts moving
+        // right away, then unmute cleanly on the user's first tap.
+        if (!mutedFallbackTriedRef.current && !userMutedRef.current) {
+          mutedFallbackTriedRef.current = true;
+          autoMutedRef.current = true;
+          setAutoMuted(true);
+          setIsMuted(true);
+          player.mute();
+          player.playVideo();
+
+          autoPlayRetryTimerRef.current = window.setTimeout(() => {
+            autoPlayRetryTimerRef.current = null;
+            if (hasStartedRef.current || !playerRef.current) return;
+            if (pipWindowRef.current && !pipWindowRef.current.closed) return;
+            try {
+              const retryState = playerRef.current.getPlayerState();
+              if (retryState !== 1 && retryState !== 3) {
+                setNeedsDirectTap(true);
+              }
+            } catch {
+              // Ignore if settling
+            }
+          }, 1200);
+          return;
         }
+
+        setNeedsDirectTap(true);
       } catch {
         // Ignore if settling
       }
-    }, 1500);
-  }, []);
+    }, 900);
+  }, [clearAutoplayTimers]);
 
   const syncProgress = useCallback(() => {
     if (scrubbingRef.current) return;
@@ -446,7 +485,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const activeVideoId = video?.videoId || null;
   const hasVideo = Boolean(activeVideoId);
 
-  // Lightweight progress polling for flush bottom red bar + mini-player
   useEffect(() => {
     if (!activeVideoId) return;
     syncProgress();
@@ -456,7 +494,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(id);
   }, [mode, activeVideoId, controlsOpen, isPlaying, isEnded, syncProgress]);
 
-  // Animate mini-player snapping smoothly into its corner
   useEffect(() => {
     if (mode !== "mini" || !shouldPopMiniRef.current) return;
     shouldPopMiniRef.current = false;
@@ -478,7 +515,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [mode]);
 
-  // Remember the feed page the user came from before opening /watch
   useEffect(() => {
     function handleDocumentClick(e: MouseEvent) {
       if (window.location.pathname === "/watch") return;
@@ -577,13 +613,31 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
   const ensureUnmuted = useCallback((player?: YTPlayerInstance | null) => {
     const target = player || playerRef.current;
-    if (!target || userMutedRef.current) return;
+    if (!target || userMutedRef.current || autoMutedRef.current) return;
     try {
       target.unMute();
       target.setVolume(100);
       setIsMuted(false);
     } catch {
       // Ignore if player is still settling
+    }
+  }, []);
+
+  const unmuteFromUserGesture = useCallback(() => {
+    userMutedRef.current = false;
+    autoMutedRef.current = false;
+    setAutoMuted(false);
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      player.unMute();
+      player.setVolume(100);
+      setIsMuted(false);
+      if (!isPlayingRef.current) {
+        player.playVideo();
+      }
+    } catch {
+      // Ignore
     }
   }, []);
 
@@ -622,10 +676,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
   const clearTransientTimers = useCallback(() => {
     clearAutoHideTimer();
-    if (autoplayCheckTimerRef.current !== null) {
-      window.clearTimeout(autoplayCheckTimerRef.current);
-      autoplayCheckTimerRef.current = null;
-    }
+    clearAutoplayTimers();
     if (tapTimerRef.current !== null) {
       window.clearTimeout(tapTimerRef.current);
       tapTimerRef.current = null;
@@ -634,7 +685,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(seekBadgeTimerRef.current);
       seekBadgeTimerRef.current = null;
     }
-  }, [clearAutoHideTimer]);
+  }, [clearAutoHideTimer, clearAutoplayTimers]);
 
   const closePlayer = useCallback(() => {
     closeExternalPipWindow();
@@ -644,6 +695,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     setDockDragging(false);
     pipOpenedAtRef.current = 0;
     userMutedRef.current = false;
+    autoMutedRef.current = false;
+    mutedFallbackTriedRef.current = false;
     hasStartedRef.current = false;
     currentSecRef.current = 0;
     resumeSecRef.current = 0;
@@ -653,6 +706,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     watchSlotRef.current = null;
     setCountdown(null);
     setIsMuted(false);
+    setAutoMuted(false);
     setIsPlaying(false);
     setHasStarted(false);
     setIsEnded(false);
@@ -689,19 +743,24 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
       const current = videoRef.current;
       const isSameVideo = current?.videoId === meta.videoId;
+      const alreadySwitchedInGesture =
+        !isSameVideo && mountedVideoIdRef.current === meta.videoId;
 
-      if (!isSameVideo) {
+      if (!isSameVideo && !alreadySwitchedInGesture) {
         if (pipWindowRef.current && !pipWindowRef.current.closed) {
           closeExternalPipWindow();
         }
         clearTransientTimers();
         pipOpenedAtRef.current = 0;
         userMutedRef.current = false;
+        autoMutedRef.current = false;
+        mutedFallbackTriedRef.current = false;
         hasStartedRef.current = false;
         currentSecRef.current = 0;
         resumeSecRef.current = 0;
         setCountdown(null);
         setIsMuted(false);
+        setAutoMuted(false);
         setIsPlaying(false);
         setHasStarted(false);
         setIsEnded(false);
@@ -722,6 +781,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         prev
           ? {
               ...prev,
+              videoId: meta.videoId,
               title: meta.title,
               thumbnailUrl: meta.thumbnailUrl,
               nextVideoId: meta.nextVideoId,
@@ -729,6 +789,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             }
           : meta
       );
+
+      if (alreadySwitchedInGesture && !hasStartedRef.current && playerReadyRef.current) {
+        startAutoplayCheck();
+      }
 
       if (pipWindowRef.current && !pipWindowRef.current.closed) {
         setMode("external");
@@ -741,6 +805,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       clearInlineDockStyles,
       clearTransientTimers,
       closeExternalPipWindow,
+      startAutoplayCheck,
     ]
   );
 
@@ -802,8 +867,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     [clearInlineDockStyles, clearAutoHideTimer, disconnectObservers, closePlayer]
   );
 
-  // Effect 1: Create ONE persistent warm iframe & YT.Player instance.
-  // Rebuilds only when the player closes/reopens or when toggling native YT controls.
+  // Create ONE persistent warm iframe & YT.Player instance
   useEffect(() => {
     const host = playerHostRef.current;
     if (!host) return;
@@ -835,6 +899,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     playerReadyRef.current = false;
     apiFailedRef.current = false;
     hasStartedRef.current = false;
+    mutedFallbackTriedRef.current = false;
+    autoMutedRef.current = false;
+    setAutoMuted(false);
     setHasStarted(false);
     setNeedsDirectTap(false);
     mountedVideoIdRef.current = startVideoId;
@@ -865,13 +932,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               playerReadyRef.current = true;
 
               try {
-                // If user switched videos before the API finished initializing, jump directly
                 const desiredId = mountedVideoIdRef.current;
                 if (desiredId && desiredId !== startVideoId) {
                   event.target.loadVideoById?.(desiredId, 0);
                 }
 
-                if (!userMutedRef.current) {
+                if (!userMutedRef.current && !autoMutedRef.current) {
                   event.target.unMute();
                   event.target.setVolume(100);
                   setIsMuted(false);
@@ -905,13 +971,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 setIsPlaying(true);
                 setIsEnded(false);
                 setNeedsDirectTap(false);
-                if (autoplayCheckTimerRef.current !== null) {
-                  window.clearTimeout(autoplayCheckTimerRef.current);
-                  autoplayCheckTimerRef.current = null;
-                }
+                clearAutoplayTimers();
 
                 try {
-                  if (!userMutedRef.current && event.target.isMuted()) {
+                  if (
+                    !userMutedRef.current &&
+                    !autoMutedRef.current &&
+                    event.target.isMuted()
+                  ) {
                     event.target.unMute();
                     event.target.setVolume(100);
                     setIsMuted(false);
@@ -979,13 +1046,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     hasVideo,
     nativeControls,
     clearAutoHideTimer,
+    clearAutoplayTimers,
     clearTransientTimers,
     scheduleAutoHide,
     startAutoplayCheck,
     syncProgress,
   ]);
 
-  // Effect 2: Reuse the warm iframe with loadVideoById() when switching videos — much faster
+  // Reuse the warm iframe with loadVideoById() when switching videos
   useEffect(() => {
     if (!activeVideoId) return;
     if (!mountedVideoIdRef.current || mountedVideoIdRef.current === activeVideoId) {
@@ -1004,6 +1072,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     mountedVideoIdRef.current = activeVideoId;
     hasStartedRef.current = false;
     currentSecRef.current = 0;
+    mutedFallbackTriedRef.current = false;
+    autoMutedRef.current = false;
+    setAutoMuted(false);
     setHasStarted(false);
     setIsPlaying(false);
     setIsEnded(false);
@@ -1226,13 +1297,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const player = playerRef.current;
     if (!player) return;
     try {
-      if (isMuted || player.isMuted()) {
+      if (isMuted || autoMutedRef.current || player.isMuted()) {
         userMutedRef.current = false;
+        autoMutedRef.current = false;
+        setAutoMuted(false);
         player.unMute();
         player.setVolume(100);
         setIsMuted(false);
       } else {
         userMutedRef.current = true;
+        autoMutedRef.current = false;
+        setAutoMuted(false);
         player.mute();
         setIsMuted(true);
       }
@@ -1250,8 +1325,16 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       const state = player.getPlayerState();
 
       if (state === 0 || isEnded) {
+        if (!userMutedRef.current && autoMutedRef.current) {
+          autoMutedRef.current = false;
+          setAutoMuted(false);
+          player.unMute();
+          player.setVolume(100);
+          setIsMuted(false);
+        } else {
+          ensureUnmuted(player);
+        }
         player.seekTo?.(0, true);
-        ensureUnmuted(player);
         player.playVideo();
         setIsEnded(false);
         currentSecRef.current = 0;
@@ -1268,7 +1351,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         clearAutoHideTimer();
         syncProgress();
       } else {
-        ensureUnmuted(player);
+        if (!userMutedRef.current && autoMutedRef.current) {
+          autoMutedRef.current = false;
+          setAutoMuted(false);
+          player.unMute();
+          player.setVolume(100);
+          setIsMuted(false);
+        } else {
+          ensureUnmuted(player);
+        }
         player.playVideo();
         setIsEnded(false);
         setIsPlaying(true);
@@ -1277,6 +1368,51 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore
     }
+  }
+
+  function switchVideoInGesture(targetId: string, pushPrevToHistory: boolean) {
+    const currentId = mountedVideoIdRef.current;
+    if (pushPrevToHistory && currentId && currentId !== targetId) {
+      const nextStack = [...prevHistoryRef.current, currentId].slice(-25);
+      prevHistoryRef.current = nextStack;
+      setCanGoPrev(nextStack.length > 0);
+    }
+
+    skipHistoryPushRef.current = true;
+    hasStartedRef.current = false;
+    currentSecRef.current = 0;
+    mutedFallbackTriedRef.current = false;
+    setHasStarted(false);
+    setIsPlaying(false);
+    setIsEnded(false);
+    setCurrentSec(0);
+    setDurationSec(0);
+    setProgressPct(0);
+    setCountdown(null);
+    setControlsOpen(false);
+    setNeedsDirectTap(false);
+    setSeekBadge(null);
+
+    const player = playerRef.current;
+    if (playerReadyRef.current && player) {
+      try {
+        if (!userMutedRef.current) {
+          autoMutedRef.current = false;
+          setAutoMuted(false);
+          player.unMute();
+          player.setVolume(100);
+          setIsMuted(false);
+        }
+        player.loadVideoById?.(targetId, 0);
+        mountedVideoIdRef.current = targetId;
+        player.playVideo();
+        startAutoplayCheck();
+      } catch {
+        // Effect 2 will handle fallback
+      }
+    }
+
+    router.push(`/watch?v=${targetId}`);
   }
 
   function handlePrevVideo() {
@@ -1299,17 +1435,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     prevHistoryRef.current = nextStack;
     setCanGoPrev(nextStack.length > 0);
     if (prevId) {
-      skipHistoryPushRef.current = true;
-      setCountdown(null);
-      router.push(`/watch?v=${prevId}`);
+      switchVideoInGesture(prevId, false);
     }
   }
 
   function handleNextVideo() {
     const nextId = videoRef.current?.nextVideoId;
     if (!nextId) return;
-    setCountdown(null);
-    router.push(`/watch?v=${nextId}`);
+    switchVideoInGesture(nextId, true);
   }
 
   function handleCycleSpeed() {
@@ -1357,7 +1490,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    // iPhone Safari fallback: hand off to YouTube's built-in fullscreen control
     handleOpenNativeControls();
   }
 
@@ -1452,6 +1584,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }
 
   function handleDockTap(clientX: number) {
+    // If the phone forced muted autoplay, the very first tap unmutes immediately
+    if (autoMutedRef.current) {
+      unmuteFromUserGesture();
+      return;
+    }
+
     const rect = frameWrapperRef.current?.getBoundingClientRect();
     const relX =
       rect && rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
@@ -1504,7 +1642,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }, DOUBLE_TAP_WINDOW_MS);
   }
 
-  // --- Drag down ANYWHERE on the docked video to turn into floating mini-player ---
   const onDockDragStart = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     if (modeRef.current !== "docked" || !videoRef.current) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -1763,7 +1900,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {/* Solid black safe-area bar behind iPhone status bar on mobile /watch */}
       {isDockedVisible && isMobileViewport && (
         <div
           aria-hidden="true"
@@ -1771,7 +1907,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         />
       )}
 
-      {/* Single persistent player container - keeps one warm iframe alive */}
       <div
         ref={frameWrapperRef}
         style={wrapperStyle}
@@ -1779,7 +1914,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       >
         <div ref={playerHostRef} className="h-full w-full" />
 
-        {/* Instant thumbnail poster until playback begins (hides black flash & double red play icon) */}
+        {/* Instant thumbnail poster until playback starts */}
         {(isDockedVisible || isMiniVisible) && posterUrl && !showPassThrough && (
           <img
             src={posterUrl}
@@ -1794,14 +1929,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           />
         )}
 
-        {/* Subtle spinner while first frame buffers */}
+        {/* Buffering spinner before first frame */}
         {isDockedVisible && !hasStarted && !showPassThrough && !controlsOpen && (
           <div className="pointer-events-none absolute inset-0 z-[12] flex items-center justify-center bg-black/20">
             <span className="h-10 w-10 animate-spin rounded-full border-2 border-white/25 border-t-white" />
           </div>
         )}
 
-        {/* Docked full-video gesture surface: drag down ANYWHERE to minimize */}
+        {/* Gesture surface for drag-to-minimize, double-tap seek, and tap-to-unmute */}
         {isDockedVisible && !showPassThrough && (
           <div
             role="presentation"
@@ -1811,6 +1946,34 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             onPointerCancel={(e) => finishDockDrag(e, true)}
             className="absolute inset-0 z-10 cursor-grab touch-none select-none active:cursor-grabbing"
           />
+        )}
+
+        {/* One-tap unmute pill when mobile forced muted autoplay */}
+        {isDockedVisible && autoMuted && !showPassThrough && !controlsOpen && (
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              unmuteFromUserGesture();
+            }}
+            className="absolute bottom-3 left-2.5 z-20 flex items-center gap-1.5 rounded-full bg-black/75 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm transition hover:bg-black/90 active:scale-95"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              className="h-3.5 w-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M11 5L6 9H2v6h4l5 4V5z" />
+              <path d="M23 9l-6 6M17 9l6 6" />
+            </svg>
+            <span>Tap for sound</span>
+          </button>
         )}
 
         {/* Double-tap seek ripple badge */}
@@ -1824,7 +1987,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Temporary cue when native YouTube UI or direct tap is active */}
+        {/* Fallback cue when both unmuted & muted autoplay were blocked (e.g. Low Power Mode) */}
         {isDockedVisible && showPassThrough && (
           <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-3">
             {needsDirectTap && !nativeControls ? (
@@ -1843,10 +2006,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Docked YouTube-style overlay (empty area lets drags pass straight through) */}
+        {/* Docked controls overlay */}
         {isDockedVisible && !showPassThrough && controlsOpen && (
           <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-b from-black/55 via-black/15 to-black/60">
-            {/* Top bar: Minimize (⌄) left; Autoplay pill + PiP + Mute + Speed + Native UI gear right */}
             <div className="flex items-center justify-between px-2.5 pt-2">
               <button
                 type="button"
@@ -1873,44 +2035,31 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </button>
 
               <div className="flex items-center gap-1.5">
-                {/* Compact Autoplay switch matching YouTube mobile top bar */}
+                {/* Clean Auto switch without a duplicate pause glyph */}
                 <button
                   type="button"
                   role="switch"
                   aria-checked={autoplay}
                   aria-label={autoplay ? "Autoplay on" : "Autoplay off"}
+                  title={autoplay ? "Autoplay: On" : "Autoplay: Off"}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     toggleAutoplay();
                   }}
-                  className="pointer-events-auto relative flex h-6 w-11 items-center rounded-full bg-white/30 px-0.5 backdrop-blur-sm transition active:scale-95"
+                  className="pointer-events-auto flex h-7 items-center gap-1.5 rounded-full bg-black/45 px-2 text-[11px] font-medium text-white backdrop-blur-sm transition hover:bg-black/65 active:scale-95"
                 >
+                  <span>Auto</span>
                   <span
-                    className={`flex h-5 w-5 items-center justify-center rounded-full bg-white text-black shadow transition-transform ${
-                      autoplay ? "translate-x-5" : "translate-x-0"
+                    className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                      autoplay ? "bg-[#ff0000]" : "bg-white/30"
                     }`}
                   >
-                    {autoplay ? (
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="h-2.5 w-2.5 translate-x-[0.5px]"
-                        fill="currentColor"
-                        aria-hidden="true"
-                      >
-                        <path d="M4.5 3.5v9l7-4.5-7-4.5Z" />
-                      </svg>
-                    ) : (
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="h-2.5 w-2.5"
-                        fill="currentColor"
-                        aria-hidden="true"
-                      >
-                        <rect x="4" y="3.5" width="2.5" height="9" rx="0.7" />
-                        <rect x="9.5" y="3.5" width="2.5" height="9" rx="0.7" />
-                      </svg>
-                    )}
+                    <span
+                      className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${
+                        autoplay ? "translate-x-3.5" : "translate-x-0.5"
+                      }`}
+                    />
                   </span>
                 </button>
 
@@ -2134,7 +2283,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </button>
             </div>
 
-            {/* Bottom bar: translucent time pill left, fullscreen right */}
             <div className="flex items-center justify-between px-2.5 pb-2.5">
               <span className="rounded-full bg-black/55 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-[2px]">
                 {formatTime(currentSec)}
@@ -2183,7 +2331,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Flush bottom red progress bar (always visible on docked player; interactive scrub when controls open) */}
+        {/* Flush bottom red progress bar */}
         {isDockedVisible && !showPassThrough && (
           <div
             ref={scrubBarRef}
@@ -2226,7 +2374,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 onClick={() => {
                   const id = video.nextVideoId;
                   setCountdown(null);
-                  if (id) router.push(`/watch?v=${id}`);
+                  if (id) switchVideoInGesture(id, true);
                 }}
                 className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black transition hover:bg-zinc-200"
               >
@@ -2243,7 +2391,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Mini-player drag/tap surface + YouTube-style corner controls */}
+        {/* Mini-player controls */}
         {isMiniVisible && (
           <>
             <div
@@ -2263,7 +2411,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               className="absolute inset-0 z-10 cursor-grab touch-none select-none active:cursor-grabbing"
             />
 
-            {/* Top-left: Play / Pause / Replay */}
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -2316,7 +2463,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               )}
             </button>
 
-            {/* Top-right: Close (×) */}
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -2354,7 +2500,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </button>
             )}
 
-            {/* Flush bottom red progress bar */}
             <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[3px] bg-white/25">
               <div
                 className="h-full bg-[#ff0000] transition-[width] duration-200 ease-linear"
