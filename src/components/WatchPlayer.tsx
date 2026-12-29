@@ -22,14 +22,10 @@ export function WatchPlayer({
   const {
     activeVideoId,
     mode,
-    autoplay,
-    supportsExternalPip,
     dockDragging,
     registerWatchSlot,
     updateActiveMeta,
     unregisterWatchSlot,
-    toggleAutoplay,
-    minimizeToCorner,
     toggleExternalPip,
   } = useMiniPlayer();
 
@@ -78,7 +74,13 @@ export function WatchPlayer({
   const inExternalPip = activeVideoId === videoId && mode === "external";
 
   return (
-    <div className="-mt-3 space-y-2.5 sm:mt-0">
+    <div className="-mt-3 sm:mt-0">
+      {/* Safe-area spacer matching the pinned black status-bar backdrop on mobile */}
+      <div
+        aria-hidden="true"
+        className="h-[env(safe-area-inset-top)] bg-black sm:hidden"
+      />
+
       <div className="relative">
         {thumbnailUrl && (
           <div
@@ -118,112 +120,11 @@ export function WatchPlayer({
         </div>
       </div>
 
-      <div
-        className={`relative flex flex-wrap items-center gap-2 px-3 text-xs text-[#aaaaaa] sm:px-0 ${
-          embedHintBlocked ? "justify-between" : "justify-end"
-        }`}
-      >
-        {embedHintBlocked && (
-          <span>
-            YouTube may restrict embedding for this video if the uploader disabled embeds.
-          </span>
-        )}
-
-        <div className="flex items-center gap-2">
-          {/* In-app floating mini-player icon */}
-          <button
-            type="button"
-            onClick={minimizeToCorner}
-            aria-label="Minimize to mini-player"
-            title="Mini-player (browse other videos)"
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#272727] text-[#f1f1f1] transition hover:bg-[#3f3f3f] active:scale-90"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              className="h-4 w-4"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="3" y="5" width="18" height="14" rx="2" />
-              <rect
-                x="12"
-                y="12"
-                width="7"
-                height="5"
-                rx="1"
-                fill="currentColor"
-                stroke="none"
-              />
-            </svg>
-          </button>
-
-          {/* Desktop OS always-on-top PiP window (Chrome / Edge / Brave) */}
-          {supportsExternalPip && (
-            <button
-              type="button"
-              onClick={toggleExternalPip}
-              aria-label={
-                inExternalPip
-                  ? "Exit pop-out Picture-in-Picture"
-                  : "Pop-out Picture-in-Picture window"
-              }
-              title={
-                inExternalPip
-                  ? "Exit pop-out window"
-                  : "Pop-out Picture-in-Picture window"
-              }
-              className={`flex h-8 w-8 items-center justify-center rounded-full transition active:scale-90 ${
-                inExternalPip
-                  ? "bg-white text-black hover:bg-zinc-200"
-                  : "bg-[#272727] text-[#f1f1f1] hover:bg-[#3f3f3f]"
-              }`}
-            >
-              <svg
-                viewBox="0 0 24 24"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M14 5h5v5" />
-                <path d="M19 5l-7 7" />
-                <path d="M19 14v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3" />
-              </svg>
-            </button>
-          )}
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoplay}
-            onClick={toggleAutoplay}
-            className="flex items-center gap-2 rounded-full bg-[#272727] px-3 py-1.5 text-xs font-medium text-[#f1f1f1] transition hover:bg-[#3f3f3f]"
-          >
-            <span>Autoplay</span>
-            <span
-              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                autoplay ? "bg-[#ff0000]" : "bg-zinc-600"
-              }`}
-            >
-              <span
-                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                  autoplay ? "translate-x-3.5" : "translate-x-0.5"
-                }`}
-              />
-            </span>
-            <span className={autoplay ? "text-white" : "text-zinc-400"}>
-              {autoplay ? "On" : "Off"}
-            </span>
-          </button>
-        </div>
-      </div>
+      {embedHintBlocked && (
+        <p className="px-3 pt-2 text-xs text-[#aaaaaa] sm:px-0">
+          YouTube may restrict embedding for this video if the uploader disabled embeds.
+        </p>
+      )}
     </div>
   );
 }
