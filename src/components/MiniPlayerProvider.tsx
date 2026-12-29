@@ -18,6 +18,7 @@ const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.75];
 interface YTPlayerInstance {
   playVideo: () => void;
   pauseVideo: () => void;
+  loadVideoById?: (videoId: string, startSeconds?: number) => void;
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
@@ -169,6 +170,30 @@ function formatTime(rawSec: number): string {
   return `${m}:${sStr}`;
 }
 
+function buildEmbedUrl(
+  videoId: string,
+  nativeControls: boolean,
+  startSec = 0
+): string {
+  const params = new URLSearchParams({
+    autoplay: "1",
+    playsinline: "1",
+    rel: "0",
+    controls: nativeControls ? "1" : "0",
+    iv_load_policy: "3",
+    modestbranding: "1",
+    enablejsapi: "1",
+    origin: typeof window !== "undefined" ? window.location.origin : "",
+  });
+  if (!nativeControls) {
+    params.set("fs", "0");
+  }
+  if (startSec > 0) {
+    params.set("start", String(Math.floor(startSec)));
+  }
+  return `https://www.youtube.com/embed/${videoId}?${params.toString()}`;
+}
+
 const CORNER_CLASSES: Record<Corner, string> = {
   br: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] right-3 md:bottom-5 md:right-5",
   bl: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] left-3 md:bottom-5 md:left-5",
@@ -176,9 +201,9 @@ const CORNER_CLASSES: Record<Corner, string> = {
   tl: "top-[calc(4rem+env(safe-area-inset-top))] left-3 md:top-[4.5rem] md:left-5",
 };
 
-const DOCK_MINIMIZE_DISTANCE = 90;
-const DOCK_MINIMIZE_FLICK_DISTANCE = 40;
-const DOCK_MINIMIZE_FLICK_VELOCITY = 0.45;
+const DOCK_MINIMIZE_DISTANCE = 85;
+const DOCK_MINIMIZE_FLICK_DISTANCE = 38;
+const DOCK_MINIMIZE_FLICK_VELOCITY = 0.42;
 const DOUBLE_TAP_WINDOW_MS = 230;
 const CONTROLS_HIDE_DELAY_MS = 3000;
 
@@ -188,8 +213,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const [mode, setMode] = useState<PlayerMode>("docked");
   const [corner, setCorner] = useState<Corner>("br");
   const [slotRect, setSlotRect] = useState<SlotRect | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState(false);
   const [autoplay, setAutoplay] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
   const [isEnded, setIsEnded] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [currentSec, setCurrentSec] = useState(0);
@@ -197,9 +224,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const [progressPct, setProgressPct] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [controlsOpen, setControlsOpen] = useState(false);
-  const [nativePassThrough, setNativePassThrough] = useState(false);
+  const [nativeControls, setNativeControls] = useState(false);
   const [needsDirectTap, setNeedsDirectTap] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [canGoPrev, setCanGoPrev] = useState(false);
   const [seekBadge, setSeekBadge] = useState<{
     side: "left" | "right";
     label: string;
@@ -210,6 +238,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
   const frameWrapperRef = useRef<HTMLDivElement | null>(null);
   const playerHostRef = useRef<HTMLDivElement | null>(null);
+  const iframeNodeRef = useRef<HTMLIFrameElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const watchSlotRef = useRef<HTMLDivElement | null>(null);
   const scrubBarRef = useRef<HTMLDivElement | null>(null);
@@ -228,6 +257,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const userMutedRef = useRef(false);
   const scrubbingRef = useRef(false);
   const scrubTargetSecRef = useRef(0);
+  const mountedVideoIdRef = useRef<string | null>(null);
+  const playerReadyRef = useRef(false);
+  const apiFailedRef = useRef(false);
+  const hasStartedRef = useRef(false);
+  const currentSecRef = useRef(0);
+  const resumeSecRef = useRef(0);
+  const prevHistoryRef = useRef<string[]>([]);
+  const skipHistoryPushRef = useRef(false);
 
   const videoRef = useRef<MiniPlayerVideo | null>(null);
   const modeRef = useRef<PlayerMode>("docked");
@@ -235,6 +272,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const isPlayingRef = useRef(false);
   const durationRef = useRef(0);
   const controlsOpenRef = useRef(false);
+  const nativeControlsRef = useRef(false);
 
   const lastTapRef = useRef<{ time: number; side: TapSide }>({
     time: 0,
@@ -284,6 +322,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }, [controlsOpen]);
 
   useEffect(() => {
+    nativeControlsRef.current = nativeControls;
+  }, [nativeControls]);
+
+  // Track mobile viewport cleanly so docked player pins fixed on phones
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 639px)");
+    const update = () => setIsMobileViewport(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
       if (saved === "0" || saved === "false") {
@@ -306,12 +357,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     document.addEventListener("fullscreenchange", handleFsChange);
     document.addEventListener("webkitfullscreenchange", handleFsChange);
 
-    // Pre-warm YouTube IFrame API when browser is idle so first video starts faster
+    // Pre-warm YouTube IFrame API early so first open is snappy
     const timer = window.setTimeout(() => {
       loadYouTubeIframeApi().catch(() => {
         // Non-fatal; will retry on video open
       });
-    }, 1200);
+    }, 600);
 
     return () => {
       window.clearTimeout(timer);
@@ -319,6 +370,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       document.removeEventListener("webkitfullscreenchange", handleFsChange);
     };
   }, []);
+
+  // Prefetch next Up Next route so pressing Next / Autoplay is nearly instant
+  const nextVideoId = video?.nextVideoId || null;
+  useEffect(() => {
+    if (!nextVideoId) return;
+    try {
+      router.prefetch(`/watch?v=${nextVideoId}`);
+    } catch {
+      // Ignore prefetch errors
+    }
+  }, [nextVideoId, router]);
 
   const clearAutoHideTimer = useCallback(() => {
     if (autoHideTimerRef.current !== null) {
@@ -338,6 +400,25 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }, CONTROLS_HIDE_DELAY_MS);
   }, [clearAutoHideTimer]);
 
+  const startAutoplayCheck = useCallback(() => {
+    if (autoplayCheckTimerRef.current !== null) {
+      window.clearTimeout(autoplayCheckTimerRef.current);
+    }
+    autoplayCheckTimerRef.current = window.setTimeout(() => {
+      autoplayCheckTimerRef.current = null;
+      if (hasStartedRef.current || !playerRef.current) return;
+      if (pipWindowRef.current && !pipWindowRef.current.closed) return;
+      try {
+        const state = playerRef.current.getPlayerState();
+        if (state !== 1 && state !== 3) {
+          setNeedsDirectTap(true);
+        }
+      } catch {
+        // Ignore if settling
+      }
+    }, 1500);
+  }, []);
+
   const syncProgress = useCallback(() => {
     if (scrubbingRef.current) return;
     const player = playerRef.current;
@@ -352,6 +433,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       if (duration > 0 && Number.isFinite(duration)) {
         setDurationSec(duration);
         if (Number.isFinite(current) && current >= 0) {
+          currentSecRef.current = current;
           setCurrentSec(current);
           setProgressPct(Math.min(100, Math.max(0, (current / duration) * 100)));
         }
@@ -362,16 +444,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const activeVideoId = video?.videoId || null;
+  const hasVideo = Boolean(activeVideoId);
 
-  // Poll playback progress while mini-player is open or docked controls HUD is visible
+  // Lightweight progress polling for flush bottom red bar + mini-player
   useEffect(() => {
-    const shouldPoll =
-      Boolean(activeVideoId) &&
-      (mode === "mini" || (mode === "docked" && controlsOpen));
-    if (!shouldPoll) return;
+    if (!activeVideoId) return;
     syncProgress();
     if (!isPlaying || isEnded) return;
-    const id = window.setInterval(syncProgress, 250);
+    const intervalMs = mode === "mini" || controlsOpen ? 250 : 500;
+    const id = window.setInterval(syncProgress, intervalMs);
     return () => window.clearInterval(id);
   }, [mode, activeVideoId, controlsOpen, isPlaying, isEnded, syncProgress]);
 
@@ -388,7 +469,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
         ],
         {
-          duration: 200,
+          duration: 180,
           easing: "cubic-bezier(0.2, 0.9, 0.25, 1)",
         }
       );
@@ -482,7 +563,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (mode !== "docked") return;
+    if (mode !== "docked" || isMobileViewport) return;
     const onResize = () => measureSlot();
     window.addEventListener("resize", onResize, { passive: true });
     window.addEventListener("orientationchange", onResize, { passive: true });
@@ -492,7 +573,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("orientationchange", onResize);
       window.cancelAnimationFrame(rafId);
     };
-  }, [mode, video?.videoId, measureSlot]);
+  }, [mode, isMobileViewport, video?.videoId, measureSlot]);
 
   const ensureUnmuted = useCallback((player?: YTPlayerInstance | null) => {
     const target = player || playerRef.current;
@@ -563,19 +644,26 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     setDockDragging(false);
     pipOpenedAtRef.current = 0;
     userMutedRef.current = false;
+    hasStartedRef.current = false;
+    currentSecRef.current = 0;
+    resumeSecRef.current = 0;
+    prevHistoryRef.current = [];
+    skipHistoryPushRef.current = false;
     disconnectObservers();
     watchSlotRef.current = null;
     setCountdown(null);
     setIsMuted(false);
     setIsPlaying(false);
+    setHasStarted(false);
     setIsEnded(false);
     setCurrentSec(0);
     setDurationSec(0);
     setProgressPct(0);
     setPlaybackRate(1);
     setControlsOpen(false);
-    setNativePassThrough(false);
+    setNativeControls(false);
     setNeedsDirectTap(false);
+    setCanGoPrev(false);
     setSeekBadge(null);
     setSlotRect(null);
     setMode("docked");
@@ -609,16 +697,20 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         clearTransientTimers();
         pipOpenedAtRef.current = 0;
         userMutedRef.current = false;
+        hasStartedRef.current = false;
+        currentSecRef.current = 0;
+        resumeSecRef.current = 0;
         setCountdown(null);
         setIsMuted(false);
         setIsPlaying(false);
+        setHasStarted(false);
         setIsEnded(false);
         setCurrentSec(0);
         setDurationSec(0);
         setProgressPct(0);
         setPlaybackRate(1);
         setControlsOpen(false);
-        setNativePassThrough(false);
+        setNativeControls(false);
         setNeedsDirectTap(false);
         setSeekBadge(null);
         setVideo(meta);
@@ -688,7 +780,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         clearAutoHideTimer();
         setDockDragging(false);
         setControlsOpen(false);
-        setNativePassThrough(false);
         disconnectObservers();
         watchSlotRef.current = null;
 
@@ -711,13 +802,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     [clearInlineDockStyles, clearAutoHideTimer, disconnectObservers, closePlayer]
   );
 
-  // Mount / destroy the single persistent YouTube iframe only when videoId changes
+  // Effect 1: Create ONE persistent warm iframe & YT.Player instance.
+  // Rebuilds only when the player closes/reopens or when toggling native YT controls.
   useEffect(() => {
     const host = playerHostRef.current;
     if (!host) return;
 
-    if (!activeVideoId) {
+    if (!hasVideo) {
       clearTransientTimers();
+      playerReadyRef.current = false;
+      mountedVideoIdRef.current = null;
+      iframeNodeRef.current = null;
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -730,39 +825,23 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const startVideoId = videoRef.current?.videoId;
+    if (!startVideoId) return;
+
     let cancelled = false;
-    let hasStarted = false;
-    userMutedRef.current = false;
-    setIsMuted(false);
-    setCountdown(null);
-    setIsEnded(false);
-    setCurrentSec(0);
-    setDurationSec(0);
-    setProgressPct(0);
-    setPlaybackRate(1);
-    setControlsOpen(false);
-    setNativePassThrough(false);
+    const startSec = resumeSecRef.current;
+    resumeSecRef.current = 0;
+
+    playerReadyRef.current = false;
+    apiFailedRef.current = false;
+    hasStartedRef.current = false;
+    setHasStarted(false);
     setNeedsDirectTap(false);
-
-    const clearCheckTimer = () => {
-      if (autoplayCheckTimerRef.current !== null) {
-        window.clearTimeout(autoplayCheckTimerRef.current);
-        autoplayCheckTimerRef.current = null;
-      }
-    };
-
-    const params = new URLSearchParams({
-      autoplay: "1",
-      playsinline: "1",
-      rel: "0",
-      controls: "1",
-      enablejsapi: "1",
-      origin: window.location.origin,
-    });
+    mountedVideoIdRef.current = startVideoId;
 
     const iframe = document.createElement("iframe");
-    iframe.id = `santube-player-${activeVideoId}`;
-    iframe.src = `https://www.youtube.com/embed/${activeVideoId}?${params.toString()}`;
+    iframe.id = "santube-persistent-player";
+    iframe.src = buildEmbedUrl(startVideoId, nativeControls, startSec);
     iframe.title = videoRef.current?.title || "SanTube player";
     iframe.allow =
       "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
@@ -771,6 +850,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     iframe.loading = "eager";
     iframe.className = "h-full w-full border-0";
 
+    iframeNodeRef.current = iframe;
     host.innerHTML = "";
     host.appendChild(iframe);
 
@@ -782,8 +862,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           events: {
             onReady: (event) => {
               if (cancelled) return;
+              playerReadyRef.current = true;
+
               try {
-                // Always start unmuted at full volume (never auto-mute on load)
+                // If user switched videos before the API finished initializing, jump directly
+                const desiredId = mountedVideoIdRef.current;
+                if (desiredId && desiredId !== startVideoId) {
+                  event.target.loadVideoById?.(desiredId, 0);
+                }
+
                 if (!userMutedRef.current) {
                   event.target.unMute();
                   event.target.setVolume(100);
@@ -792,11 +879,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
                 const state = event.target.getPlayerState();
                 if (state === 1) {
-                  hasStarted = true;
+                  hasStartedRef.current = true;
+                  setHasStarted(true);
                   setIsPlaying(true);
                   setIsEnded(false);
                   setNeedsDirectTap(false);
-                  setNativePassThrough(false);
                   syncProgress();
                   return;
                 }
@@ -807,33 +894,21 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 // Ignore if player is still settling
               }
 
-              // If the browser blocks unmuted autoplay (e.g. cold open on iOS Safari),
-              // never mute the video—just allow one direct tap into the iframe to play with sound.
-              clearCheckTimer();
-              autoplayCheckTimerRef.current = window.setTimeout(() => {
-                if (cancelled || hasStarted || !playerRef.current) return;
-                if (pipWindowRef.current && !pipWindowRef.current.closed) return;
-                try {
-                  const state = playerRef.current.getPlayerState();
-                  if (state !== 1 && state !== 3) {
-                    setNeedsDirectTap(true);
-                    setNativePassThrough(true);
-                  }
-                } catch {
-                  // Ignore if torn down
-                }
-              }, 1400);
+              startAutoplayCheck();
             },
             onStateChange: (event) => {
               if (cancelled) return;
 
               if (event.data === 1) {
-                hasStarted = true;
+                hasStartedRef.current = true;
+                setHasStarted(true);
                 setIsPlaying(true);
                 setIsEnded(false);
-                clearCheckTimer();
                 setNeedsDirectTap(false);
-                setNativePassThrough(false);
+                if (autoplayCheckTimerRef.current !== null) {
+                  window.clearTimeout(autoplayCheckTimerRef.current);
+                  autoplayCheckTimerRef.current = null;
+                }
 
                 try {
                   if (!userMutedRef.current && event.target.isMuted()) {
@@ -848,7 +923,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 }
 
                 syncProgress();
-                if (controlsOpenRef.current) {
+                if (controlsOpenRef.current && !nativeControlsRef.current) {
                   scheduleAutoHide();
                 }
               } else if (event.data === 2) {
@@ -881,12 +956,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         playerRef.current = player;
       })
       .catch(() => {
-        // Direct iframe above keeps playing if the API script is blocked
+        apiFailedRef.current = true;
       });
 
     return () => {
       cancelled = true;
       clearTransientTimers();
+      playerReadyRef.current = false;
+      mountedVideoIdRef.current = null;
+      iframeNodeRef.current = null;
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -898,12 +976,68 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       host.innerHTML = "";
     };
   }, [
-    activeVideoId,
+    hasVideo,
+    nativeControls,
     clearAutoHideTimer,
     clearTransientTimers,
     scheduleAutoHide,
+    startAutoplayCheck,
     syncProgress,
   ]);
+
+  // Effect 2: Reuse the warm iframe with loadVideoById() when switching videos — much faster
+  useEffect(() => {
+    if (!activeVideoId) return;
+    if (!mountedVideoIdRef.current || mountedVideoIdRef.current === activeVideoId) {
+      return;
+    }
+
+    const previousId = mountedVideoIdRef.current;
+    if (skipHistoryPushRef.current) {
+      skipHistoryPushRef.current = false;
+    } else if (previousId && previousId !== activeVideoId) {
+      const nextStack = [...prevHistoryRef.current, previousId].slice(-25);
+      prevHistoryRef.current = nextStack;
+      setCanGoPrev(nextStack.length > 0);
+    }
+
+    mountedVideoIdRef.current = activeVideoId;
+    hasStartedRef.current = false;
+    currentSecRef.current = 0;
+    setHasStarted(false);
+    setIsPlaying(false);
+    setIsEnded(false);
+    setCurrentSec(0);
+    setDurationSec(0);
+    setProgressPct(0);
+    setCountdown(null);
+    setControlsOpen(false);
+    setNeedsDirectTap(false);
+    setSeekBadge(null);
+
+    const player = playerRef.current;
+    if (playerReadyRef.current && player) {
+      try {
+        if (typeof player.loadVideoById === "function") {
+          player.loadVideoById(activeVideoId, 0);
+          ensureUnmuted(player);
+          player.playVideo();
+          startAutoplayCheck();
+          return;
+        }
+      } catch {
+        // Fall through to src swap below
+      }
+    }
+
+    if (apiFailedRef.current && iframeNodeRef.current) {
+      iframeNodeRef.current.src = buildEmbedUrl(
+        activeVideoId,
+        nativeControlsRef.current,
+        0
+      );
+    }
+  }, [activeVideoId, ensureUnmuted, startAutoplayCheck]);
 
   useEffect(() => {
     if (countdown === null) return;
@@ -937,7 +1071,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
       return next;
     });
-  }, []);
+    if (controlsOpenRef.current) scheduleAutoHide();
+  }, [scheduleAutoHide]);
 
   const minimizeToCorner = useCallback(() => {
     if (!videoRef.current) return;
@@ -946,7 +1081,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     dockDragRef.current.active = false;
     setDockDragging(false);
     setControlsOpen(false);
-    setNativePassThrough(false);
+    setNativeControls(false);
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closeExternalPipWindow();
     }
@@ -1024,16 +1159,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       pipWin.document.body.style.background = "#000";
       pipWin.document.body.style.overflow = "hidden";
 
-      const pipParams = new URLSearchParams({
-        autoplay: "1",
-        playsinline: "1",
-        rel: "0",
-        origin: window.location.origin,
-      });
-      if (startSec > 0) pipParams.set("start", String(startSec));
-
       const pipIframe = pipWin.document.createElement("iframe");
-      pipIframe.src = `https://www.youtube.com/embed/${current.videoId}?${pipParams.toString()}`;
+      pipIframe.src = buildEmbedUrl(current.videoId, true, startSec);
       pipIframe.title = current.title || "SanTube PiP";
       pipIframe.allow =
         "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share";
@@ -1073,6 +1200,28 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     resumeMainFromExternalPip,
   ]);
 
+  function handleOpenNativeControls() {
+    try {
+      const t = playerRef.current?.getCurrentTime?.() || currentSecRef.current;
+      resumeSecRef.current = Math.max(0, Math.floor(t));
+    } catch {
+      resumeSecRef.current = Math.max(0, Math.floor(currentSecRef.current));
+    }
+    setControlsOpen(false);
+    clearAutoHideTimer();
+    setNativeControls(true);
+  }
+
+  function handleExitNativeControls() {
+    try {
+      const t = playerRef.current?.getCurrentTime?.() || currentSecRef.current;
+      resumeSecRef.current = Math.max(0, Math.floor(t));
+    } catch {
+      resumeSecRef.current = Math.max(0, Math.floor(currentSecRef.current));
+    }
+    setNativeControls(false);
+  }
+
   function handleToggleMute() {
     const player = playerRef.current;
     if (!player) return;
@@ -1105,6 +1254,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         ensureUnmuted(player);
         player.playVideo();
         setIsEnded(false);
+        currentSecRef.current = 0;
         setCurrentSec(0);
         setProgressPct(0);
         setIsPlaying(true);
@@ -1127,6 +1277,39 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore
     }
+  }
+
+  function handlePrevVideo() {
+    if (currentSecRef.current > 3 || prevHistoryRef.current.length === 0) {
+      try {
+        playerRef.current?.seekTo?.(0, true);
+        currentSecRef.current = 0;
+        setCurrentSec(0);
+        setProgressPct(0);
+        setIsEnded(false);
+      } catch {
+        // Ignore
+      }
+      if (controlsOpenRef.current) scheduleAutoHide();
+      return;
+    }
+
+    const nextStack = [...prevHistoryRef.current];
+    const prevId = nextStack.pop();
+    prevHistoryRef.current = nextStack;
+    setCanGoPrev(nextStack.length > 0);
+    if (prevId) {
+      skipHistoryPushRef.current = true;
+      setCountdown(null);
+      router.push(`/watch?v=${prevId}`);
+    }
+  }
+
+  function handleNextVideo() {
+    const nextId = videoRef.current?.nextVideoId;
+    if (!nextId) return;
+    setCountdown(null);
+    router.push(`/watch?v=${nextId}`);
   }
 
   function handleCycleSpeed() {
@@ -1174,9 +1357,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    // iPhone Safari fallback: hand control straight to YouTube's built-in fullscreen button
-    setControlsOpen(false);
-    setNativePassThrough(true);
+    // iPhone Safari fallback: hand off to YouTube's built-in fullscreen control
+    handleOpenNativeControls();
   }
 
   function seekByDelta(deltaSec: number) {
@@ -1192,9 +1374,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           : 0;
       const target = Math.max(
         0,
-        duration > 0 ? Math.min(duration - 0.5, current + deltaSec) : current + deltaSec
+        duration > 0
+          ? Math.min(duration - 0.5, current + deltaSec)
+          : current + deltaSec
       );
       player.seekTo?.(target, true);
+      currentSecRef.current = target;
       setCurrentSec(target);
       if (duration > 0) {
         setProgressPct(Math.min(100, Math.max(0, (target / duration) * 100)));
@@ -1225,6 +1410,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     const targetSec = ratio * duration;
     scrubTargetSecRef.current = targetSec;
+    currentSecRef.current = targetSec;
     setCurrentSec(targetSec);
     setProgressPct(ratio * 100);
   }
@@ -1428,7 +1614,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const el = frameWrapperRef.current;
     if (el && moved) {
       el.style.transition =
-        "transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1), border-radius 220ms ease, box-shadow 220ms ease";
+        "transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1), border-radius 200ms ease, box-shadow 200ms ease";
       el.style.transform = "translate3d(0, 0, 0) scale(1)";
       el.style.borderRadius = "";
       el.style.boxShadow = "";
@@ -1436,7 +1622,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         snapBackTimerRef.current = null;
         clearInlineDockStyles();
         setDockDragging(false);
-      }, 230);
+      }, 210);
     } else {
       clearInlineDockStyles();
       setDockDragging(false);
@@ -1525,19 +1711,31 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const isDockedVisible = Boolean(video && mode === "docked" && slotRect);
+  const isDockedVisible = Boolean(
+    video && mode === "docked" && (isMobileViewport || slotRect)
+  );
   const isMiniVisible = Boolean(video && mode === "mini");
+  const showPassThrough = nativeControls || needsDirectTap;
+  const posterUrl =
+    video?.thumbnailUrl ||
+    (activeVideoId
+      ? `https://i.ytimg.com/vi/${activeVideoId}/hqdefault.jpg`
+      : "");
 
   const wrapperClassName = isMiniVisible
     ? `fixed z-[45] aspect-video w-[46vw] min-w-[180px] max-w-[232px] overflow-hidden rounded-xl bg-black shadow-[0_10px_28px_rgba(0,0,0,0.65)] ring-1 ring-white/10 sm:w-[272px] sm:max-w-none md:w-[320px] ${CORNER_CLASSES[corner]}`
-    : isDockedVisible
-      ? `absolute overflow-hidden bg-black sm:rounded-xl ${
+    : isDockedVisible && isMobileViewport
+      ? `fixed inset-x-0 top-[env(safe-area-inset-top)] aspect-video w-full overflow-hidden bg-black ${
           dockDragging ? "z-[45]" : "z-30"
         }`
-      : "pointer-events-none fixed left-[-9999px] top-0 h-px w-px opacity-0";
+      : isDockedVisible
+        ? `absolute overflow-hidden bg-black sm:rounded-xl ${
+            dockDragging ? "z-[45]" : "z-30"
+          }`
+        : "pointer-events-none fixed left-[-9999px] top-0 h-px w-px opacity-0";
 
   const wrapperStyle =
-    isDockedVisible && slotRect
+    isDockedVisible && !isMobileViewport && slotRect
       ? {
           top: `${slotRect.top}px`,
           left: `${slotRect.left}px`,
@@ -1565,7 +1763,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {/* Single persistent player container - never unmounts when switching pages */}
+      {/* Solid black safe-area bar behind iPhone status bar on mobile /watch */}
+      {isDockedVisible && isMobileViewport && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-x-0 top-0 z-30 h-[env(safe-area-inset-top)] bg-black"
+        />
+      )}
+
+      {/* Single persistent player container - keeps one warm iframe alive */}
       <div
         ref={frameWrapperRef}
         style={wrapperStyle}
@@ -1573,8 +1779,30 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       >
         <div ref={playerHostRef} className="h-full w-full" />
 
+        {/* Instant thumbnail poster until playback begins (hides black flash & double red play icon) */}
+        {(isDockedVisible || isMiniVisible) && posterUrl && !showPassThrough && (
+          <img
+            src={posterUrl}
+            alt=""
+            loading="eager"
+            decoding="async"
+            fetchPriority="high"
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 z-[5] h-full w-full object-cover transition-opacity duration-200 ${
+              hasStarted ? "opacity-0" : "opacity-100"
+            }`}
+          />
+        )}
+
+        {/* Subtle spinner while first frame buffers */}
+        {isDockedVisible && !hasStarted && !showPassThrough && !controlsOpen && (
+          <div className="pointer-events-none absolute inset-0 z-[12] flex items-center justify-center bg-black/20">
+            <span className="h-10 w-10 animate-spin rounded-full border-2 border-white/25 border-t-white" />
+          </div>
+        )}
+
         {/* Docked full-video gesture surface: drag down ANYWHERE to minimize */}
-        {isDockedVisible && !nativePassThrough && (
+        {isDockedVisible && !showPassThrough && (
           <div
             role="presentation"
             onPointerDown={onDockDragStart}
@@ -1596,89 +1824,239 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* When native YouTube controls are temporarily exposed */}
-        {isDockedVisible && nativePassThrough && (
+        {/* Temporary cue when native YouTube UI or direct tap is active */}
+        {isDockedVisible && showPassThrough && (
           <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-3">
-            {needsDirectTap ? (
+            {needsDirectTap && !nativeControls ? (
               <div className="rounded-full bg-black/75 px-3.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
                 Tap video to play with sound
               </div>
             ) : (
               <button
                 type="button"
-                onClick={() => setNativePassThrough(false)}
+                onClick={handleExitNativeControls}
                 className="pointer-events-auto rounded-full bg-black/75 px-3.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition hover:bg-black/90 active:scale-95"
               >
-                Drag mode
+                Done
               </button>
             )}
           </div>
         )}
 
-        {/* Docked custom controls overlay (empty area lets drags pass straight through) */}
-        {isDockedVisible && !nativePassThrough && controlsOpen && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-black/35">
-            {/* Top row */}
-            <div className="flex items-center justify-end gap-2 px-3 pt-2.5">
+        {/* Docked YouTube-style overlay (empty area lets drags pass straight through) */}
+        {isDockedVisible && !showPassThrough && controlsOpen && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-b from-black/55 via-black/15 to-black/60">
+            {/* Top bar: Minimize (⌄) left; Autoplay pill + PiP + Mute + Speed + Native UI gear right */}
+            <div className="flex items-center justify-between px-2.5 pt-2">
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleToggleMute();
+                  minimizeToCorner();
                 }}
-                aria-label={isMuted ? "Unmute" : "Mute"}
-                className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
+                aria-label="Minimize to mini-player"
+                className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full text-white transition hover:bg-black/45 active:scale-90"
               >
-                {isMuted ? (
-                  <svg
-                    viewBox="0 0 24 24"
-                    className="h-4 w-4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M11 5L6 9H2v6h4l5 4V5z" />
-                    <path d="M23 9l-6 6M17 9l6 6" />
-                  </svg>
-                ) : (
-                  <svg
-                    viewBox="0 0 24 24"
-                    className="h-4 w-4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M11 5L6 9H2v6h4l5 4V5z" />
-                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                  </svg>
-                )}
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-5 w-5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
               </button>
 
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setControlsOpen(false);
-                  clearAutoHideTimer();
-                  setNativePassThrough(true);
-                }}
-                className="pointer-events-auto flex h-8 items-center rounded-full bg-black/60 px-2.5 text-[11px] font-medium text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-95"
-              >
-                YT UI
-              </button>
+              <div className="flex items-center gap-1.5">
+                {/* Compact Autoplay switch matching YouTube mobile top bar */}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoplay}
+                  aria-label={autoplay ? "Autoplay on" : "Autoplay off"}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleAutoplay();
+                  }}
+                  className="pointer-events-auto relative flex h-6 w-11 items-center rounded-full bg-white/30 px-0.5 backdrop-blur-sm transition active:scale-95"
+                >
+                  <span
+                    className={`flex h-5 w-5 items-center justify-center rounded-full bg-white text-black shadow transition-transform ${
+                      autoplay ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  >
+                    {autoplay ? (
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="h-2.5 w-2.5 translate-x-[0.5px]"
+                        fill="currentColor"
+                        aria-hidden="true"
+                      >
+                        <path d="M4.5 3.5v9l7-4.5-7-4.5Z" />
+                      </svg>
+                    ) : (
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="h-2.5 w-2.5"
+                        fill="currentColor"
+                        aria-hidden="true"
+                      >
+                        <rect x="4" y="3.5" width="2.5" height="9" rx="0.7" />
+                        <rect x="9.5" y="3.5" width="2.5" height="9" rx="0.7" />
+                      </svg>
+                    )}
+                  </span>
+                </button>
+
+                {supportsExternalPip && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleExternalPip();
+                    }}
+                    aria-label="Pop-out Picture-in-Picture"
+                    className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full text-white transition hover:bg-black/45 active:scale-90"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-[18px] w-[18px]"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <rect x="3" y="5" width="18" height="14" rx="2" />
+                      <rect
+                        x="12"
+                        y="12"
+                        width="7"
+                        height="5"
+                        rx="1"
+                        fill="currentColor"
+                        stroke="none"
+                      />
+                    </svg>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleToggleMute();
+                  }}
+                  aria-label={isMuted ? "Unmute" : "Mute"}
+                  className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full text-white transition hover:bg-black/45 active:scale-90"
+                >
+                  {isMuted ? (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-[18px] w-[18px]"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                      <path d="M23 9l-6 6M17 9l6 6" />
+                    </svg>
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-[18px] w-[18px]"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                    </svg>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCycleSpeed();
+                  }}
+                  aria-label="Playback speed"
+                  className="pointer-events-auto rounded-md bg-black/40 px-1.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-black/65 active:scale-95"
+                >
+                  {playbackRate}×
+                </button>
+
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleOpenNativeControls();
+                  }}
+                  aria-label="Open YouTube settings and captions"
+                  title="Captions & quality"
+                  className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full text-white transition hover:bg-black/45 active:scale-90"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-[18px] w-[18px]"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                  </svg>
+                </button>
+              </div>
             </div>
 
-            {/* Center Play / Pause / Replay */}
-            <div className="flex items-center justify-center">
+            {/* Center cluster: Previous | Play/Pause/Replay | Next */}
+            <div className="flex items-center justify-center gap-7 sm:gap-10">
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handlePrevVideo();
+                }}
+                aria-label="Previous or restart video"
+                className={`pointer-events-auto flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-[2px] transition hover:bg-black/70 active:scale-90 ${
+                  canGoPrev || currentSec > 3 ? "opacity-100" : "opacity-45"
+                }`}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-5 w-5"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <rect x="5" y="5.5" width="2.4" height="13" rx="0.8" />
+                  <path d="M18.5 5.8v12.4L8.8 12l9.7-6.2Z" />
+                </svg>
+              </button>
+
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
@@ -1693,12 +2071,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                       ? "Pause video"
                       : "Play video"
                 }
-                className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
+                className="pointer-events-auto flex h-14 w-14 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-[2px] transition hover:bg-black/75 active:scale-90"
               >
                 {isEnded ? (
                   <svg
                     viewBox="0 0 24 24"
-                    className="h-6 w-6"
+                    className="h-7 w-7"
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="2.1"
@@ -1712,7 +2090,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 ) : isPlaying ? (
                   <svg
                     viewBox="0 0 24 24"
-                    className="h-6 w-6"
+                    className="h-7 w-7"
                     fill="currentColor"
                     aria-hidden="true"
                   >
@@ -1722,7 +2100,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 ) : (
                   <svg
                     viewBox="0 0 24 24"
-                    className="h-6 w-6 translate-x-[1px]"
+                    className="h-7 w-7 translate-x-[1.5px]"
                     fill="currentColor"
                     aria-hidden="true"
                   >
@@ -1730,89 +2108,104 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                   </svg>
                 )}
               </button>
+
+              <button
+                type="button"
+                disabled={!video?.nextVideoId}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleNextVideo();
+                }}
+                aria-label="Next video"
+                className={`pointer-events-auto flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-[2px] transition hover:bg-black/70 active:scale-90 ${
+                  video?.nextVideoId ? "opacity-100" : "opacity-35"
+                }`}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-5 w-5"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path d="M5.5 5.8v12.4L15.2 12 5.5 5.8Z" />
+                  <rect x="16.6" y="5.5" width="2.4" height="13" rx="0.8" />
+                </svg>
+              </button>
             </div>
 
-            {/* Bottom bar: time, speed, fullscreen, interactive scrub bar */}
-            <div className="space-y-0.5 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-3 pb-2 pt-4">
-              <div className="flex items-center justify-between text-[11px] font-medium text-white tabular-nums">
-                <span>
-                  {formatTime(currentSec)}
-                  <span className="text-zinc-300">
-                    {" "}
-                    / {formatTime(durationSec)}
-                  </span>
+            {/* Bottom bar: translucent time pill left, fullscreen right */}
+            <div className="flex items-center justify-between px-2.5 pb-2.5">
+              <span className="rounded-full bg-black/55 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-white backdrop-blur-[2px]">
+                {formatTime(currentSec)}
+                <span className="text-zinc-300">
+                  {" "}
+                  / {formatTime(durationSec)}
                 </span>
+              </span>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleCycleSpeed();
-                    }}
-                    className="pointer-events-auto rounded-md bg-black/50 px-2 py-0.5 text-[11px] font-semibold text-white transition hover:bg-black/75 active:scale-95"
-                  >
-                    {playbackRate}×
-                  </button>
-
-                  <button
-                    type="button"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleFullscreen();
-                    }}
-                    aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                    className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-md bg-black/50 text-white transition hover:bg-black/75 active:scale-90"
-                  >
-                    <svg
-                      viewBox="0 0 24 24"
-                      className="h-4 w-4"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      {isFullscreen ? (
-                        <>
-                          <path d="M9 3v4a2 2 0 0 1-2 2H3" />
-                          <path d="M15 3v4a2 2 0 0 0 2 2h4" />
-                          <path d="M9 21v-4a2 2 0 0 0-2-2H3" />
-                          <path d="M15 21v-4a2 2 0 0 1 2-2h4" />
-                        </>
-                      ) : (
-                        <>
-                          <path d="M3 9V5a2 2 0 0 1 2-2h4" />
-                          <path d="M21 9V5a2 2 0 0 0-2-2h-4" />
-                          <path d="M3 15v4a2 2 0 0 0 2 2h4" />
-                          <path d="M21 15v4a2 2 0 0 1-2 2h-4" />
-                        </>
-                      )}
-                    </svg>
-                  </button>
-                </div>
-              </div>
-
-              <div
-                ref={scrubBarRef}
-                onPointerDown={handleScrubPointerDown}
-                onPointerMove={handleScrubPointerMove}
-                onPointerUp={handleScrubPointerUp}
-                onPointerCancel={handleScrubPointerUp}
-                onClick={(e) => e.stopPropagation()}
-                className="pointer-events-auto relative flex h-6 w-full cursor-pointer touch-none items-center"
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleFullscreen();
+                }}
+                aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full text-white transition hover:bg-black/45 active:scale-90"
               >
-                <div className="h-[3px] w-full rounded-full bg-white/30">
-                  <div
-                    className="relative h-full rounded-full bg-[#ff0000]"
-                    style={{ width: `${progressPct}%` }}
-                  >
-                    <span className="absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 translate-x-1/2 rounded-full bg-[#ff0000] shadow" />
-                  </div>
-                </div>
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-[18px] w-[18px]"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  {isFullscreen ? (
+                    <>
+                      <path d="M9 4v5H4" />
+                      <path d="M15 20v-5h5" />
+                    </>
+                  ) : (
+                    <>
+                      <path d="M15 4h5v5" />
+                      <path d="M9 20H4v-5" />
+                      <path d="M20 4 14 10" />
+                      <path d="M4 20 10 14" />
+                    </>
+                  )}
+                </svg>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Flush bottom red progress bar (always visible on docked player; interactive scrub when controls open) */}
+        {isDockedVisible && !showPassThrough && (
+          <div
+            ref={scrubBarRef}
+            onPointerDown={controlsOpen ? handleScrubPointerDown : undefined}
+            onPointerMove={controlsOpen ? handleScrubPointerMove : undefined}
+            onPointerUp={controlsOpen ? handleScrubPointerUp : undefined}
+            onPointerCancel={controlsOpen ? handleScrubPointerUp : undefined}
+            onClick={controlsOpen ? (e) => e.stopPropagation() : undefined}
+            className={`absolute inset-x-0 bottom-0 z-30 flex items-end ${
+              controlsOpen
+                ? "pointer-events-auto h-6 cursor-pointer touch-none"
+                : "pointer-events-none h-[3px]"
+            }`}
+          >
+            <div className="h-[3px] w-full bg-white/25">
+              <div
+                className="relative h-full bg-[#ff0000] transition-[width] duration-150 ease-linear"
+                style={{ width: `${progressPct}%` }}
+              >
+                {controlsOpen && (
+                  <span className="absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 translate-x-1/2 rounded-full bg-[#ff0000] shadow" />
+                )}
               </div>
             </div>
           </div>
@@ -1820,14 +2213,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
         {/* Autoplay countdown */}
         {isDockedVisible && countdown !== null && video?.nextVideoId && (
-          <div className="absolute bottom-4 right-4 z-30 max-w-xs space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5 text-white shadow-xl backdrop-blur">
+          <div className="absolute bottom-3 right-3 z-30 max-w-[230px] space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3 text-white shadow-xl backdrop-blur">
             <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
               Up next in {countdown}s
             </p>
-            <p className="line-clamp-2 text-sm font-semibold">
+            <p className="line-clamp-2 text-xs font-semibold">
               {video.nextVideoTitle || "Next video"}
             </p>
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex items-center gap-2 pt-0.5">
               <button
                 type="button"
                 onClick={() => {
@@ -1850,7 +2243,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Mini-player drag/tap surface + YouTube-style overlay controls */}
+        {/* Mini-player drag/tap surface + YouTube-style corner controls */}
         {isMiniVisible && (
           <>
             <div
