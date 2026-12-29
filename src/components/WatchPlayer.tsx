@@ -31,10 +31,6 @@ export function WatchPlayer({
     toggleAutoplay,
     minimizeToCorner,
     toggleExternalPip,
-    onDockDragStart,
-    onDockDragMove,
-    onDockDragEnd,
-    onDockDragCancel,
   } = useMiniPlayer();
 
   const metaRef = useRef({
@@ -82,7 +78,7 @@ export function WatchPlayer({
   const inExternalPip = activeVideoId === videoId && mode === "external";
 
   return (
-    <div className="space-y-2.5">
+    <div className="-mt-3 space-y-2.5 sm:mt-0">
       <div className="relative">
         {thumbnailUrl && (
           <div
@@ -94,31 +90,6 @@ export function WatchPlayer({
               backgroundPosition: "center",
             }}
           />
-        )}
-
-        {/* Top pull-down handle to shrink into floating mini-player */}
-        {!inExternalPip && (
-          <div
-            role="slider"
-            aria-label="Pull down to minimize video"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={dockDragging ? 50 : 0}
-            tabIndex={0}
-            onPointerDown={onDockDragStart}
-            onPointerMove={onDockDragMove}
-            onPointerUp={onDockDragEnd}
-            onPointerCancel={onDockDragCancel}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown" || e.key === "Enter") {
-                e.preventDefault();
-                minimizeToCorner();
-              }
-            }}
-            className="-mt-2.5 flex h-7 w-full cursor-grab touch-none select-none items-center justify-center bg-[#0f0f0f] active:cursor-grabbing sm:mt-0 sm:h-4 sm:opacity-50 sm:transition-opacity sm:hover:opacity-100"
-          >
-            <span className="h-1 w-11 rounded-full bg-zinc-500/80 transition-colors hover:bg-zinc-300" />
-          </div>
         )}
 
         {/* Reserved 16:9 slot where MiniPlayerProvider positions the live iframe */}
