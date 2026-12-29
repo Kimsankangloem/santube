@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 
 const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
 const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.75];
@@ -101,6 +101,7 @@ interface MiniPlayerContextValue {
   autoplay: boolean;
   supportsExternalPip: boolean;
   dockDragging: boolean;
+  playVideoInGesture: (meta: MiniPlayerVideo) => void;
   registerWatchSlot: (el: HTMLDivElement, meta: MiniPlayerVideo) => void;
   updateActiveMeta: (meta: MiniPlayerVideo) => void;
   unregisterWatchSlot: (videoId: string) => void;
@@ -193,6 +194,16 @@ function buildEmbedUrl(
   return `https://www.youtube.com/embed/${videoId}?${params.toString()}`;
 }
 
+function isPlaceholderTitle(title?: string): boolean {
+  return !title || title === "Loading video…";
+}
+
+function isFallbackThumb(url?: string): boolean {
+  return Boolean(
+    url && /^https:\/\/i\.ytimg\.com\/vi\/[^/]+\/hqdefault\.jpg$/.test(url)
+  );
+}
+
 const CORNER_CLASSES: Record<Corner, string> = {
   br: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] right-3 md:bottom-5 md:right-5",
   bl: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] left-3 md:bottom-5 md:left-5",
@@ -205,9 +216,13 @@ const DOCK_MINIMIZE_FLICK_DISTANCE = 38;
 const DOCK_MINIMIZE_FLICK_VELOCITY = 0.42;
 const DOUBLE_TAP_WINDOW_MS = 230;
 const CONTROLS_HIDE_DELAY_MS = 3000;
+const PREWARM_TIMEOUT_MS = 8000;
 
 export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
+  const pathname = usePathname();
+  const isWatchRoute = pathname === "/watch";
+
   const [video, setVideo] = useState<MiniPlayerVideo | null>(null);
   const [mode, setMode] = useState<PlayerMode>("docked");
   const [corner, setCorner] = useState<Corner>("br");
@@ -247,6 +262,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const pipOpenedAtRef = useRef(0);
   const lastNonWatchUrlRef = useRef("");
   const pendingUnregisterTimerRef = useRef<number | null>(null);
+  const prewarmTimerRef = useRef<number | null>(null);
   const autoplayCheckTimerRef = useRef<number | null>(null);
   const autoPlayRetryTimerRef = useRef<number | null>(null);
   const autoHideTimerRef = useRef<number | null>(null);
@@ -382,6 +398,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [nextVideoId, router]);
 
+  const clearPrewarmTimer = useCallback(() => {
+    if (prewarmTimerRef.current !== null) {
+      window.clearTimeout(prewarmTimerRef.current);
+      prewarmTimerRef.current = null;
+    }
+  }, []);
+
   const clearAutoHideTimer = useCallback(() => {
     if (autoHideTimerRef.current !== null) {
       window.clearTimeout(autoHideTimerRef.current);
@@ -424,9 +447,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         const state = player.getPlayerState();
         if (state === 1 || state === 3) return;
 
-        // Strict mobile browsers block unmuted autoplay after async page loads.
-        // Fall back to muted autoplay automatically so the video starts moving
-        // right away, then unmute cleanly on the user's first tap.
+        // If strict mobile browsers still block unmuted autoplay on the first
+        // load, fall back to muted autoplay so the video starts moving right
+        // away and unmute cleanly on the user's first tap.
         if (!mutedFallbackTriedRef.current && !userMutedRef.current) {
           mutedFallbackTriedRef.current = true;
           autoMutedRef.current = true;
@@ -599,7 +622,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (mode !== "docked" || isMobileViewport) return;
+    if (mode !== "docked" || isMobileViewport || !isWatchRoute) return;
     const onResize = () => measureSlot();
     window.addEventListener("resize", onResize, { passive: true });
     window.addEventListener("orientationchange", onResize, { passive: true });
@@ -609,7 +632,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("orientationchange", onResize);
       window.cancelAnimationFrame(rafId);
     };
-  }, [mode, isMobileViewport, video?.videoId, measureSlot]);
+  }, [mode, isMobileViewport, isWatchRoute, video?.videoId, measureSlot]);
 
   const ensureUnmuted = useCallback((player?: YTPlayerInstance | null) => {
     const target = player || playerRef.current;
@@ -691,6 +714,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     closeExternalPipWindow();
     clearInlineDockStyles();
     clearTransientTimers();
+    clearPrewarmTimer();
     dockDragRef.current.active = false;
     setDockDragging(false);
     pipOpenedAtRef.current = 0;
@@ -702,6 +726,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     resumeSecRef.current = 0;
     prevHistoryRef.current = [];
     skipHistoryPushRef.current = false;
+    videoRef.current = null;
     disconnectObservers();
     watchSlotRef.current = null;
     setCountdown(null);
@@ -726,8 +751,154 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     closeExternalPipWindow,
     clearInlineDockStyles,
     clearTransientTimers,
+    clearPrewarmTimer,
     disconnectObservers,
   ]);
+
+  const loadInGesture = useCallback(
+    (meta: MiniPlayerVideo, pushPrevToHistory: boolean) => {
+      if (!meta?.videoId) return;
+
+      if (window.location.pathname !== "/watch") {
+        lastNonWatchUrlRef.current =
+          window.location.pathname + window.location.search;
+      }
+
+      if (pendingUnregisterTimerRef.current !== null) {
+        window.clearTimeout(pendingUnregisterTimerRef.current);
+        pendingUnregisterTimerRef.current = null;
+      }
+
+      const current = videoRef.current;
+
+      // Clicking the card of the video that is already loaded: unlock sound / resume
+      // without restarting playback from 0.
+      if (current?.videoId === meta.videoId) {
+        if (autoMutedRef.current) {
+          unmuteFromUserGesture();
+        } else if (playerReadyRef.current && playerRef.current) {
+          try {
+            const state = playerRef.current.getPlayerState();
+            if (state !== 1 && state !== 3 && state !== 0) {
+              ensureUnmuted(playerRef.current);
+              playerRef.current.playVideo();
+            }
+          } catch {
+            // Ignore if settling
+          }
+        }
+        return;
+      }
+
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        closeExternalPipWindow();
+        pipOpenedAtRef.current = 0;
+        modeRef.current = "docked";
+        setMode("docked");
+      }
+
+      const previousId = mountedVideoIdRef.current || current?.videoId || null;
+      if (pushPrevToHistory && previousId && previousId !== meta.videoId) {
+        const nextStack = [...prevHistoryRef.current, previousId].slice(-25);
+        prevHistoryRef.current = nextStack;
+        setCanGoPrev(nextStack.length > 0);
+      }
+
+      clearTransientTimers();
+      clearPrewarmTimer();
+      skipHistoryPushRef.current = true;
+      userMutedRef.current = false;
+      autoMutedRef.current = false;
+      mutedFallbackTriedRef.current = false;
+      hasStartedRef.current = false;
+      currentSecRef.current = 0;
+      resumeSecRef.current = 0;
+
+      const nextMeta: MiniPlayerVideo = {
+        videoId: meta.videoId,
+        title: meta.title,
+        thumbnailUrl:
+          meta.thumbnailUrl ||
+          `https://i.ytimg.com/vi/${meta.videoId}/hqdefault.jpg`,
+        nextVideoId: meta.nextVideoId,
+        nextVideoTitle: meta.nextVideoTitle,
+      };
+
+      // Update ref synchronously so unmount of the previous WatchPlayer ignores it
+      videoRef.current = nextMeta;
+      setVideo(nextMeta);
+      setAutoMuted(false);
+      setHasStarted(false);
+      setIsPlaying(false);
+      setIsEnded(false);
+      setCurrentSec(0);
+      setDurationSec(0);
+      setProgressPct(0);
+      setPlaybackRate(1);
+      setCountdown(null);
+      setControlsOpen(false);
+      setNeedsDirectTap(false);
+      setSeekBadge(null);
+
+      // If no warm iframe is mounted yet, pre-warm offscreen while /watch loads
+      if (window.location.pathname !== "/watch" && modeRef.current === "docked") {
+        prewarmTimerRef.current = window.setTimeout(() => {
+          prewarmTimerRef.current = null;
+          if (
+            !watchSlotRef.current &&
+            window.location.pathname !== "/watch" &&
+            modeRef.current === "docked"
+          ) {
+            closePlayer();
+          }
+        }, PREWARM_TIMEOUT_MS);
+      }
+
+      const player = playerRef.current;
+      if (playerReadyRef.current && player) {
+        try {
+          player.unMute();
+          player.setVolume(100);
+          setIsMuted(false);
+          player.loadVideoById?.(meta.videoId, 0);
+          mountedVideoIdRef.current = meta.videoId;
+          player.playVideo();
+          startAutoplayCheck();
+          return;
+        } catch {
+          // Fall through to Effect 2 / iframe src swap
+        }
+      }
+
+      if (mountedVideoIdRef.current) {
+        mountedVideoIdRef.current = meta.videoId;
+      }
+
+      if (apiFailedRef.current && iframeNodeRef.current) {
+        iframeNodeRef.current.src = buildEmbedUrl(
+          meta.videoId,
+          nativeControlsRef.current,
+          0
+        );
+      }
+    },
+    [
+      clearPrewarmTimer,
+      clearTransientTimers,
+      closeExternalPipWindow,
+      closePlayer,
+      ensureUnmuted,
+      startAutoplayCheck,
+      unmuteFromUserGesture,
+    ]
+  );
+
+  const playVideoInGesture = useCallback(
+    (meta: MiniPlayerVideo) => {
+      loadInGesture(meta, true);
+    },
+    [loadInGesture]
+  );
 
   const registerWatchSlot = useCallback(
     (el: HTMLDivElement, meta: MiniPlayerVideo) => {
@@ -736,6 +907,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         pendingUnregisterTimerRef.current = null;
       }
 
+      clearPrewarmTimer();
       clearInlineDockStyles();
       setDockDragging(false);
       watchSlotRef.current = el;
@@ -758,6 +930,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         hasStartedRef.current = false;
         currentSecRef.current = 0;
         resumeSecRef.current = 0;
+        videoRef.current = meta;
         setCountdown(null);
         setIsMuted(false);
         setAutoMuted(false);
@@ -777,20 +950,35 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      setVideo((prev) =>
-        prev
-          ? {
-              ...prev,
-              videoId: meta.videoId,
-              title: meta.title,
-              thumbnailUrl: meta.thumbnailUrl,
-              nextVideoId: meta.nextVideoId,
-              nextVideoTitle: meta.nextVideoTitle,
-            }
-          : meta
-      );
+      setVideo((prev) => {
+        if (!prev) return meta;
+        const mergedTitle =
+          isPlaceholderTitle(meta.title) && !isPlaceholderTitle(prev.title)
+            ? prev.title
+            : meta.title;
+        const mergedThumb =
+          prev.thumbnailUrl && isFallbackThumb(meta.thumbnailUrl)
+            ? prev.thumbnailUrl
+            : meta.thumbnailUrl || prev.thumbnailUrl;
+        const nextMeta: MiniPlayerVideo = {
+          ...prev,
+          videoId: meta.videoId,
+          title: mergedTitle,
+          thumbnailUrl: mergedThumb,
+          nextVideoId: meta.nextVideoId ?? prev.nextVideoId,
+          nextVideoTitle: meta.nextVideoTitle ?? prev.nextVideoTitle,
+        };
+        videoRef.current = nextMeta;
+        return nextMeta;
+      });
 
-      if (alreadySwitchedInGesture && !hasStartedRef.current && playerReadyRef.current) {
+      if (
+        alreadySwitchedInGesture &&
+        !hasStartedRef.current &&
+        playerReadyRef.current &&
+        autoplayCheckTimerRef.current === null &&
+        autoPlayRetryTimerRef.current === null
+      ) {
         startAutoplayCheck();
       }
 
@@ -803,6 +991,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     [
       attachSlotObservers,
       clearInlineDockStyles,
+      clearPrewarmTimer,
       clearTransientTimers,
       closeExternalPipWindow,
       startAutoplayCheck,
@@ -812,21 +1001,31 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const updateActiveMeta = useCallback((meta: MiniPlayerVideo) => {
     setVideo((prev) => {
       if (!prev || prev.videoId !== meta.videoId) return prev;
+      const mergedTitle =
+        isPlaceholderTitle(meta.title) && !isPlaceholderTitle(prev.title)
+          ? prev.title
+          : meta.title;
+      const mergedThumb =
+        prev.thumbnailUrl && isFallbackThumb(meta.thumbnailUrl)
+          ? prev.thumbnailUrl
+          : meta.thumbnailUrl || prev.thumbnailUrl;
       if (
-        prev.title === meta.title &&
-        prev.thumbnailUrl === meta.thumbnailUrl &&
+        prev.title === mergedTitle &&
+        prev.thumbnailUrl === mergedThumb &&
         prev.nextVideoId === meta.nextVideoId &&
         prev.nextVideoTitle === meta.nextVideoTitle
       ) {
         return prev;
       }
-      return {
+      const nextMeta: MiniPlayerVideo = {
         ...prev,
-        title: meta.title,
-        thumbnailUrl: meta.thumbnailUrl,
+        title: mergedTitle,
+        thumbnailUrl: mergedThumb,
         nextVideoId: meta.nextVideoId,
         nextVideoTitle: meta.nextVideoTitle,
       };
+      videoRef.current = nextMeta;
+      return nextMeta;
     });
   }, []);
 
@@ -874,6 +1073,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
     if (!hasVideo) {
       clearTransientTimers();
+      clearPrewarmTimer();
       playerReadyRef.current = false;
       mountedVideoIdRef.current = null;
       iframeNodeRef.current = null;
@@ -1047,13 +1247,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     nativeControls,
     clearAutoHideTimer,
     clearAutoplayTimers,
+    clearPrewarmTimer,
     clearTransientTimers,
     scheduleAutoHide,
     startAutoplayCheck,
     syncProgress,
   ]);
 
-  // Reuse the warm iframe with loadVideoById() when switching videos
+  // Fallback warm switch when video changes outside a VideoCard / player tap
+  // (e.g. browser Back/Forward or pasted link in the search bar)
   useEffect(() => {
     if (!activeVideoId) return;
     if (!mountedVideoIdRef.current || mountedVideoIdRef.current === activeVideoId) {
@@ -1110,6 +1312,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [activeVideoId, ensureUnmuted, startAutoplayCheck]);
 
+  const switchVideoInGesture = useCallback(
+    (meta: MiniPlayerVideo, pushPrevToHistory: boolean) => {
+      loadInGesture(meta, pushPrevToHistory);
+      router.push(`/watch?v=${meta.videoId}`);
+    },
+    [loadInGesture, router]
+  );
+
   useEffect(() => {
     if (countdown === null) return;
     const nextId = video?.nextVideoId;
@@ -1119,8 +1329,16 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
 
     if (countdown <= 0) {
+      const nextTitle = video?.nextVideoTitle;
       setCountdown(null);
-      router.push(`/watch?v=${nextId}`);
+      switchVideoInGesture(
+        {
+          videoId: nextId,
+          title: nextTitle || "Loading video…",
+          thumbnailUrl: `https://i.ytimg.com/vi/${nextId}/hqdefault.jpg`,
+        },
+        true
+      );
       return;
     }
 
@@ -1129,7 +1347,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }, 1000);
 
     return () => window.clearTimeout(timer);
-  }, [countdown, autoplay, video?.nextVideoId, mode, router]);
+  }, [countdown, autoplay, video?.nextVideoId, video?.nextVideoTitle, mode, switchVideoInGesture]);
 
   const toggleAutoplay = useCallback(() => {
     setAutoplay((prev) => {
@@ -1370,51 +1588,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  function switchVideoInGesture(targetId: string, pushPrevToHistory: boolean) {
-    const currentId = mountedVideoIdRef.current;
-    if (pushPrevToHistory && currentId && currentId !== targetId) {
-      const nextStack = [...prevHistoryRef.current, currentId].slice(-25);
-      prevHistoryRef.current = nextStack;
-      setCanGoPrev(nextStack.length > 0);
-    }
-
-    skipHistoryPushRef.current = true;
-    hasStartedRef.current = false;
-    currentSecRef.current = 0;
-    mutedFallbackTriedRef.current = false;
-    setHasStarted(false);
-    setIsPlaying(false);
-    setIsEnded(false);
-    setCurrentSec(0);
-    setDurationSec(0);
-    setProgressPct(0);
-    setCountdown(null);
-    setControlsOpen(false);
-    setNeedsDirectTap(false);
-    setSeekBadge(null);
-
-    const player = playerRef.current;
-    if (playerReadyRef.current && player) {
-      try {
-        if (!userMutedRef.current) {
-          autoMutedRef.current = false;
-          setAutoMuted(false);
-          player.unMute();
-          player.setVolume(100);
-          setIsMuted(false);
-        }
-        player.loadVideoById?.(targetId, 0);
-        mountedVideoIdRef.current = targetId;
-        player.playVideo();
-        startAutoplayCheck();
-      } catch {
-        // Effect 2 will handle fallback
-      }
-    }
-
-    router.push(`/watch?v=${targetId}`);
-  }
-
   function handlePrevVideo() {
     if (currentSecRef.current > 3 || prevHistoryRef.current.length === 0) {
       try {
@@ -1435,14 +1608,28 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     prevHistoryRef.current = nextStack;
     setCanGoPrev(nextStack.length > 0);
     if (prevId) {
-      switchVideoInGesture(prevId, false);
+      switchVideoInGesture(
+        {
+          videoId: prevId,
+          title: "Loading video…",
+          thumbnailUrl: `https://i.ytimg.com/vi/${prevId}/hqdefault.jpg`,
+        },
+        false
+      );
     }
   }
 
   function handleNextVideo() {
     const nextId = videoRef.current?.nextVideoId;
     if (!nextId) return;
-    switchVideoInGesture(nextId, true);
+    switchVideoInGesture(
+      {
+        videoId: nextId,
+        title: videoRef.current?.nextVideoTitle || "Loading video…",
+        thumbnailUrl: `https://i.ytimg.com/vi/${nextId}/hqdefault.jpg`,
+      },
+      true
+    );
   }
 
   function handleCycleSpeed() {
@@ -1584,7 +1771,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }
 
   function handleDockTap(clientX: number) {
-    // If the phone forced muted autoplay, the very first tap unmutes immediately
     if (autoMutedRef.current) {
       unmuteFromUserGesture();
       return;
@@ -1849,7 +2035,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }
 
   const isDockedVisible = Boolean(
-    video && mode === "docked" && (isMobileViewport || slotRect)
+    video &&
+      mode === "docked" &&
+      isWatchRoute &&
+      (isMobileViewport || slotRect)
   );
   const isMiniVisible = Boolean(video && mode === "mini");
   const showPassThrough = nativeControls || needsDirectTap;
@@ -1889,6 +2078,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         autoplay,
         supportsExternalPip,
         dockDragging,
+        playVideoInGesture,
         registerWatchSlot,
         updateActiveMeta,
         unregisterWatchSlot,
@@ -2035,7 +2225,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </button>
 
               <div className="flex items-center gap-1.5">
-                {/* Clean Auto switch without a duplicate pause glyph */}
                 <button
                   type="button"
                   role="switch"
@@ -2373,8 +2562,18 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => {
                   const id = video.nextVideoId;
+                  const title = video.nextVideoTitle;
                   setCountdown(null);
-                  if (id) switchVideoInGesture(id, true);
+                  if (id) {
+                    switchVideoInGesture(
+                      {
+                        videoId: id,
+                        title: title || "Loading video…",
+                        thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                      },
+                      true
+                    );
+                  }
                 }}
                 className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-black transition hover:bg-zinc-200"
               >
