@@ -13,6 +13,7 @@ import {
 import { useRouter } from "next/navigation";
 
 const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
+const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.75];
 
 interface YTPlayerInstance {
   playVideo: () => void;
@@ -20,6 +21,8 @@ interface YTPlayerInstance {
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
+  getPlaybackRate?: () => number;
+  setPlaybackRate?: (suggestedRate: number) => void;
   mute: () => void;
   unMute: () => void;
   isMuted: () => boolean;
@@ -55,6 +58,15 @@ interface DocPipApi {
   requestWindow: (opts?: DocPipOptions) => Promise<Window>;
 }
 
+interface FullscreenElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface FullscreenDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
 declare global {
   interface Window {
     YT?: YTNamespace;
@@ -73,6 +85,7 @@ export interface MiniPlayerVideo {
 
 type PlayerMode = "docked" | "mini" | "external";
 type Corner = "br" | "bl" | "tr" | "tl";
+type TapSide = "left" | "center" | "right";
 
 interface SlotRect {
   top: number;
@@ -94,10 +107,6 @@ interface MiniPlayerContextValue {
   minimizeToCorner: () => void;
   toggleExternalPip: () => Promise<void>;
   closePlayer: () => void;
-  onDockDragStart: (e: ReactPointerEvent<HTMLElement>) => void;
-  onDockDragMove: (e: ReactPointerEvent<HTMLElement>) => void;
-  onDockDragEnd: (e: ReactPointerEvent<HTMLElement>) => void;
-  onDockDragCancel: (e: ReactPointerEvent<HTMLElement>) => void;
 }
 
 const MiniPlayerContext = createContext<MiniPlayerContextValue | null>(null);
@@ -146,6 +155,20 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
   return ytApiPromise;
 }
 
+function formatTime(rawSec: number): string {
+  if (!Number.isFinite(rawSec) || rawSec <= 0) return "0:00";
+  const total = Math.floor(rawSec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const sStr = s < 10 ? `0${s}` : String(s);
+  if (h > 0) {
+    const mStr = m < 10 ? `0${m}` : String(m);
+    return `${h}:${mStr}:${sStr}`;
+  }
+  return `${m}:${sStr}`;
+}
+
 const CORNER_CLASSES: Record<Corner, string> = {
   br: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] right-3 md:bottom-5 md:right-5",
   bl: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] left-3 md:bottom-5 md:left-5",
@@ -153,9 +176,11 @@ const CORNER_CLASSES: Record<Corner, string> = {
   tl: "top-[calc(4rem+env(safe-area-inset-top))] left-3 md:top-[4.5rem] md:left-5",
 };
 
-const DOCK_MINIMIZE_DISTANCE = 95;
-const DOCK_MINIMIZE_FLICK_DISTANCE = 42;
+const DOCK_MINIMIZE_DISTANCE = 90;
+const DOCK_MINIMIZE_FLICK_DISTANCE = 40;
 const DOCK_MINIMIZE_FLICK_VELOCITY = 0.45;
+const DOUBLE_TAP_WINDOW_MS = 230;
+const CONTROLS_HIDE_DELAY_MS = 3000;
 
 export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
@@ -166,8 +191,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const [autoplay, setAutoplay] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isEnded, setIsEnded] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [currentSec, setCurrentSec] = useState(0);
+  const [durationSec, setDurationSec] = useState(0);
   const [progressPct, setProgressPct] = useState(0);
-  const [autoMuted, setAutoMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [nativePassThrough, setNativePassThrough] = useState(false);
+  const [needsDirectTap, setNeedsDirectTap] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [seekBadge, setSeekBadge] = useState<{
+    side: "left" | "right";
+    label: string;
+  } | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [supportsExternalPip, setSupportsExternalPip] = useState(false);
   const [dockDragging, setDockDragging] = useState(false);
@@ -176,20 +212,34 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const playerHostRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const watchSlotRef = useRef<HTMLDivElement | null>(null);
+  const scrubBarRef = useRef<HTMLDivElement | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
   const pipStartSecRef = useRef(0);
   const pipOpenedAtRef = useRef(0);
   const lastNonWatchUrlRef = useRef("");
   const pendingUnregisterTimerRef = useRef<number | null>(null);
-  const fallbackTimerRef = useRef<number | null>(null);
+  const autoplayCheckTimerRef = useRef<number | null>(null);
+  const autoHideTimerRef = useRef<number | null>(null);
+  const tapTimerRef = useRef<number | null>(null);
+  const seekBadgeTimerRef = useRef<number | null>(null);
   const snapBackTimerRef = useRef<number | null>(null);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const shouldPopMiniRef = useRef(false);
+  const userMutedRef = useRef(false);
+  const scrubbingRef = useRef(false);
+  const scrubTargetSecRef = useRef(0);
 
   const videoRef = useRef<MiniPlayerVideo | null>(null);
   const modeRef = useRef<PlayerMode>("docked");
   const autoplayRef = useRef(true);
   const isPlayingRef = useRef(false);
+  const durationRef = useRef(0);
+  const controlsOpenRef = useRef(false);
+
+  const lastTapRef = useRef<{ time: number; side: TapSide }>({
+    time: 0,
+    side: "center",
+  });
 
   const miniDragRef = useRef({
     active: false,
@@ -226,6 +276,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }, [isPlaying]);
 
   useEffect(() => {
+    durationRef.current = durationSec;
+  }, [durationSec]);
+
+  useEffect(() => {
+    controlsOpenRef.current = controlsOpen;
+  }, [controlsOpen]);
+
+  useEffect(() => {
     try {
       const saved = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
       if (saved === "0" || saved === "false") {
@@ -239,6 +297,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       typeof window.documentPictureInPicture?.requestWindow === "function"
     );
 
+    const handleFsChange = () => {
+      const fsDoc = document as FullscreenDocument;
+      setIsFullscreen(
+        Boolean(fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement)
+      );
+    };
+    document.addEventListener("fullscreenchange", handleFsChange);
+    document.addEventListener("webkitfullscreenchange", handleFsChange);
+
     // Pre-warm YouTube IFrame API when browser is idle so first video starts faster
     const timer = window.setTimeout(() => {
       loadYouTubeIframeApi().catch(() => {
@@ -246,10 +313,33 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       });
     }, 1200);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("fullscreenchange", handleFsChange);
+      document.removeEventListener("webkitfullscreenchange", handleFsChange);
+    };
   }, []);
 
+  const clearAutoHideTimer = useCallback(() => {
+    if (autoHideTimerRef.current !== null) {
+      window.clearTimeout(autoHideTimerRef.current);
+      autoHideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoHide = useCallback(() => {
+    clearAutoHideTimer();
+    if (!isPlayingRef.current || scrubbingRef.current) return;
+    autoHideTimerRef.current = window.setTimeout(() => {
+      autoHideTimerRef.current = null;
+      if (isPlayingRef.current && !scrubbingRef.current) {
+        setControlsOpen(false);
+      }
+    }, CONTROLS_HIDE_DELAY_MS);
+  }, [clearAutoHideTimer]);
+
   const syncProgress = useCallback(() => {
+    if (scrubbingRef.current) return;
     const player = playerRef.current;
     if (!player) return;
     try {
@@ -259,25 +349,31 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         typeof player.getCurrentTime === "function"
           ? player.getCurrentTime()
           : 0;
-      if (duration > 0 && Number.isFinite(current)) {
-        const pct = Math.min(100, Math.max(0, (current / duration) * 100));
-        setProgressPct(pct);
+      if (duration > 0 && Number.isFinite(duration)) {
+        setDurationSec(duration);
+        if (Number.isFinite(current) && current >= 0) {
+          setCurrentSec(current);
+          setProgressPct(Math.min(100, Math.max(0, (current / duration) * 100)));
+        }
       }
     } catch {
       // Ignore if player is still settling
     }
   }, []);
 
-  // Poll progress smoothly for the mini-player bottom red bar
   const activeVideoId = video?.videoId || null;
 
+  // Poll playback progress while mini-player is open or docked controls HUD is visible
   useEffect(() => {
-    if (mode !== "mini" || !activeVideoId) return;
+    const shouldPoll =
+      Boolean(activeVideoId) &&
+      (mode === "mini" || (mode === "docked" && controlsOpen));
+    if (!shouldPoll) return;
     syncProgress();
     if (!isPlaying || isEnded) return;
     const id = window.setInterval(syncProgress, 250);
     return () => window.clearInterval(id);
-  }, [mode, activeVideoId, isPlaying, isEnded, syncProgress]);
+  }, [mode, activeVideoId, controlsOpen, isPlaying, isEnded, syncProgress]);
 
   // Animate mini-player snapping smoothly into its corner
   useEffect(() => {
@@ -398,6 +494,18 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     };
   }, [mode, video?.videoId, measureSlot]);
 
+  const ensureUnmuted = useCallback((player?: YTPlayerInstance | null) => {
+    const target = player || playerRef.current;
+    if (!target || userMutedRef.current) return;
+    try {
+      target.unMute();
+      target.setVolume(100);
+      setIsMuted(false);
+    } catch {
+      // Ignore if player is still settling
+    }
+  }, []);
+
   const resumeMainFromExternalPip = useCallback(() => {
     const elapsedSec =
       pipOpenedAtRef.current > 0
@@ -411,12 +519,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         if (resumeSec > 0 && typeof playerRef.current.seekTo === "function") {
           playerRef.current.seekTo(resumeSec, true);
         }
+        ensureUnmuted(playerRef.current);
         playerRef.current.playVideo();
       } catch {
         // Ignore if player is still settling
       }
     }
-  }, []);
+  }, [ensureUnmuted]);
 
   const closeExternalPipWindow = useCallback(() => {
     const win = pipWindowRef.current;
@@ -430,23 +539,53 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const clearTransientTimers = useCallback(() => {
+    clearAutoHideTimer();
+    if (autoplayCheckTimerRef.current !== null) {
+      window.clearTimeout(autoplayCheckTimerRef.current);
+      autoplayCheckTimerRef.current = null;
+    }
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+    if (seekBadgeTimerRef.current !== null) {
+      window.clearTimeout(seekBadgeTimerRef.current);
+      seekBadgeTimerRef.current = null;
+    }
+  }, [clearAutoHideTimer]);
+
   const closePlayer = useCallback(() => {
     closeExternalPipWindow();
     clearInlineDockStyles();
+    clearTransientTimers();
     dockDragRef.current.active = false;
     setDockDragging(false);
     pipOpenedAtRef.current = 0;
+    userMutedRef.current = false;
     disconnectObservers();
     watchSlotRef.current = null;
     setCountdown(null);
-    setAutoMuted(false);
+    setIsMuted(false);
     setIsPlaying(false);
     setIsEnded(false);
+    setCurrentSec(0);
+    setDurationSec(0);
     setProgressPct(0);
+    setPlaybackRate(1);
+    setControlsOpen(false);
+    setNativePassThrough(false);
+    setNeedsDirectTap(false);
+    setSeekBadge(null);
     setSlotRect(null);
     setMode("docked");
     setVideo(null);
-  }, [closeExternalPipWindow, clearInlineDockStyles, disconnectObservers]);
+  }, [
+    closeExternalPipWindow,
+    clearInlineDockStyles,
+    clearTransientTimers,
+    disconnectObservers,
+  ]);
 
   const registerWatchSlot = useCallback(
     (el: HTMLDivElement, meta: MiniPlayerVideo) => {
@@ -467,12 +606,21 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         if (pipWindowRef.current && !pipWindowRef.current.closed) {
           closeExternalPipWindow();
         }
+        clearTransientTimers();
         pipOpenedAtRef.current = 0;
+        userMutedRef.current = false;
         setCountdown(null);
-        setAutoMuted(false);
+        setIsMuted(false);
         setIsPlaying(false);
         setIsEnded(false);
+        setCurrentSec(0);
+        setDurationSec(0);
         setProgressPct(0);
+        setPlaybackRate(1);
+        setControlsOpen(false);
+        setNativePassThrough(false);
+        setNeedsDirectTap(false);
+        setSeekBadge(null);
         setVideo(meta);
         setMode("docked");
         return;
@@ -496,7 +644,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         setMode("docked");
       }
     },
-    [attachSlotObservers, clearInlineDockStyles, closeExternalPipWindow]
+    [
+      attachSlotObservers,
+      clearInlineDockStyles,
+      clearTransientTimers,
+      closeExternalPipWindow,
+    ]
   );
 
   const updateActiveMeta = useCallback((meta: MiniPlayerVideo) => {
@@ -532,7 +685,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         if (window.location.pathname === "/watch") return;
 
         clearInlineDockStyles();
+        clearAutoHideTimer();
         setDockDragging(false);
+        setControlsOpen(false);
+        setNativePassThrough(false);
         disconnectObservers();
         watchSlotRef.current = null;
 
@@ -552,7 +708,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         }
       }, 0);
     },
-    [clearInlineDockStyles, disconnectObservers, closePlayer]
+    [clearInlineDockStyles, clearAutoHideTimer, disconnectObservers, closePlayer]
   );
 
   // Mount / destroy the single persistent YouTube iframe only when videoId changes
@@ -561,10 +717,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     if (!host) return;
 
     if (!activeVideoId) {
-      if (fallbackTimerRef.current !== null) {
-        window.clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
-      }
+      clearTransientTimers();
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -579,15 +732,22 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
     let cancelled = false;
     let hasStarted = false;
-    setAutoMuted(false);
+    userMutedRef.current = false;
+    setIsMuted(false);
     setCountdown(null);
     setIsEnded(false);
+    setCurrentSec(0);
+    setDurationSec(0);
     setProgressPct(0);
+    setPlaybackRate(1);
+    setControlsOpen(false);
+    setNativePassThrough(false);
+    setNeedsDirectTap(false);
 
-    const clearFallbackTimer = () => {
-      if (fallbackTimerRef.current !== null) {
-        window.clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
+    const clearCheckTimer = () => {
+      if (autoplayCheckTimerRef.current !== null) {
+        window.clearTimeout(autoplayCheckTimerRef.current);
+        autoplayCheckTimerRef.current = null;
       }
     };
 
@@ -595,6 +755,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       autoplay: "1",
       playsinline: "1",
       rel: "0",
+      controls: "1",
       enablejsapi: "1",
       origin: window.location.origin,
     });
@@ -622,11 +783,20 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             onReady: (event) => {
               if (cancelled) return;
               try {
+                // Always start unmuted at full volume (never auto-mute on load)
+                if (!userMutedRef.current) {
+                  event.target.unMute();
+                  event.target.setVolume(100);
+                  setIsMuted(false);
+                }
+
                 const state = event.target.getPlayerState();
                 if (state === 1) {
                   hasStarted = true;
                   setIsPlaying(true);
                   setIsEnded(false);
+                  setNeedsDirectTap(false);
+                  setNativePassThrough(false);
                   syncProgress();
                   return;
                 }
@@ -637,21 +807,22 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 // Ignore if player is still settling
               }
 
-              clearFallbackTimer();
-              fallbackTimerRef.current = window.setTimeout(() => {
+              // If the browser blocks unmuted autoplay (e.g. cold open on iOS Safari),
+              // never mute the video—just allow one direct tap into the iframe to play with sound.
+              clearCheckTimer();
+              autoplayCheckTimerRef.current = window.setTimeout(() => {
                 if (cancelled || hasStarted || !playerRef.current) return;
                 if (pipWindowRef.current && !pipWindowRef.current.closed) return;
                 try {
                   const state = playerRef.current.getPlayerState();
                   if (state !== 1 && state !== 3) {
-                    playerRef.current.mute();
-                    playerRef.current.playVideo();
-                    setAutoMuted(true);
+                    setNeedsDirectTap(true);
+                    setNativePassThrough(true);
                   }
                 } catch {
                   // Ignore if torn down
                 }
-              }, 1500);
+              }, 1400);
             },
             onStateChange: (event) => {
               if (cancelled) return;
@@ -660,22 +831,35 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 hasStarted = true;
                 setIsPlaying(true);
                 setIsEnded(false);
-                clearFallbackTimer();
-                syncProgress();
+                clearCheckTimer();
+                setNeedsDirectTap(false);
+                setNativePassThrough(false);
+
                 try {
-                  if (!event.target.isMuted()) {
-                    setAutoMuted(false);
+                  if (!userMutedRef.current && event.target.isMuted()) {
+                    event.target.unMute();
+                    event.target.setVolume(100);
+                    setIsMuted(false);
+                  } else {
+                    setIsMuted(Boolean(event.target.isMuted()));
                   }
                 } catch {
                   // Ignore
                 }
+
+                syncProgress();
+                if (controlsOpenRef.current) {
+                  scheduleAutoHide();
+                }
               } else if (event.data === 2) {
                 setIsPlaying(false);
+                clearAutoHideTimer();
                 syncProgress();
               } else if (event.data === 0) {
                 setIsPlaying(false);
                 setIsEnded(true);
                 setProgressPct(100);
+                clearAutoHideTimer();
               } else if (event.data === 5) {
                 setIsPlaying(false);
                 setIsEnded(false);
@@ -702,7 +886,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
-      clearFallbackTimer();
+      clearTransientTimers();
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -713,7 +897,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
       host.innerHTML = "";
     };
-  }, [activeVideoId, syncProgress]);
+  }, [
+    activeVideoId,
+    clearAutoHideTimer,
+    clearTransientTimers,
+    scheduleAutoHide,
+    syncProgress,
+  ]);
 
   useEffect(() => {
     if (countdown === null) return;
@@ -752,8 +942,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const minimizeToCorner = useCallback(() => {
     if (!videoRef.current) return;
     clearInlineDockStyles();
+    clearAutoHideTimer();
     dockDragRef.current.active = false;
     setDockDragging(false);
+    setControlsOpen(false);
+    setNativePassThrough(false);
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closeExternalPipWindow();
     }
@@ -772,6 +965,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [
+    clearAutoHideTimer,
     clearInlineDockStyles,
     closeExternalPipWindow,
     disconnectObservers,
@@ -879,151 +1073,27 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     resumeMainFromExternalPip,
   ]);
 
-  // --- Pull down from top to turn into floating mini-player ---
-  const onDockDragStart = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => {
-      if (modeRef.current !== "docked" || !videoRef.current) return;
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-
-      if (snapBackTimerRef.current !== null) {
-        window.clearTimeout(snapBackTimerRef.current);
-        snapBackTimerRef.current = null;
-      }
-
-      const now = performance.now();
-      dockDragRef.current = {
-        active: true,
-        startX: e.clientX,
-        startY: e.clientY,
-        lastY: e.clientY,
-        lastTime: now,
-        velocityY: 0,
-        dy: 0,
-        moved: false,
-      };
-
-      const el = frameWrapperRef.current;
-      if (el) {
-        el.style.transition = "none";
-        el.style.transformOrigin = "center top";
-        el.style.willChange = "transform, border-radius";
-      }
-
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore if pointer capture isn't supported
-      }
-    },
-    []
-  );
-
-  const onDockDragMove = useCallback((e: ReactPointerEvent<HTMLElement>) => {
-    const drag = dockDragRef.current;
-    if (!drag.active) return;
-
-    const rawDx = e.clientX - drag.startX;
-    const rawDy = e.clientY - drag.startY;
-    const dy = Math.max(0, rawDy);
-    const dx = rawDx * 0.25;
-
-    const now = performance.now();
-    const dt = now - drag.lastTime;
-    if (dt > 0) {
-      drag.velocityY = (e.clientY - drag.lastY) / dt;
-    }
-    drag.lastY = e.clientY;
-    drag.lastTime = now;
-    drag.dy = dy;
-
-    if (!drag.moved && dy > 6) {
-      drag.moved = true;
-      setDockDragging(true);
-    }
-
-    const el = frameWrapperRef.current;
-    if (el && drag.moved) {
-      const progress = Math.min(1, dy / 260);
-      const scale = 1 - progress * 0.42;
-      const radius = Math.round(progress * 18);
-      el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scale})`;
-      el.style.borderRadius = `${radius}px`;
-      el.style.boxShadow =
-        progress > 0.04 ? "0 16px 40px rgba(0, 0, 0, 0.68)" : "";
-    }
-  }, []);
-
-  const finishDockDrag = useCallback(
-    (e: ReactPointerEvent<HTMLElement>, cancelled: boolean) => {
-      const drag = dockDragRef.current;
-      if (!drag.active) return;
-
-      const { dy, velocityY, moved } = drag;
-      drag.active = false;
-      drag.moved = false;
-      drag.dy = 0;
-      drag.velocityY = 0;
-
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // Ignore
-      }
-
-      const shouldMinimize =
-        !cancelled &&
-        moved &&
-        (dy >= DOCK_MINIMIZE_DISTANCE ||
-          (dy >= DOCK_MINIMIZE_FLICK_DISTANCE &&
-            velocityY >= DOCK_MINIMIZE_FLICK_VELOCITY));
-
-      if (shouldMinimize) {
-        minimizeToCorner();
-        return;
-      }
-
-      const el = frameWrapperRef.current;
-      if (el && moved) {
-        el.style.transition =
-          "transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1), border-radius 220ms ease, box-shadow 220ms ease";
-        el.style.transform = "translate3d(0, 0, 0) scale(1)";
-        el.style.borderRadius = "";
-        el.style.boxShadow = "";
-        snapBackTimerRef.current = window.setTimeout(() => {
-          snapBackTimerRef.current = null;
-          clearInlineDockStyles();
-          setDockDragging(false);
-        }, 230);
-      } else {
-        clearInlineDockStyles();
-        setDockDragging(false);
-      }
-    },
-    [clearInlineDockStyles, minimizeToCorner]
-  );
-
-  const onDockDragEnd = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => finishDockDrag(e, false),
-    [finishDockDrag]
-  );
-
-  const onDockDragCancel = useCallback(
-    (e: ReactPointerEvent<HTMLElement>) => finishDockDrag(e, true),
-    [finishDockDrag]
-  );
-
-  function handleUnmute() {
+  function handleToggleMute() {
+    const player = playerRef.current;
+    if (!player) return;
     try {
-      playerRef.current?.unMute();
-      playerRef.current?.setVolume(100);
-      playerRef.current?.playVideo();
+      if (isMuted || player.isMuted()) {
+        userMutedRef.current = false;
+        player.unMute();
+        player.setVolume(100);
+        setIsMuted(false);
+      } else {
+        userMutedRef.current = true;
+        player.mute();
+        setIsMuted(true);
+      }
     } catch {
       // Ignore
     }
-    setAutoMuted(false);
+    if (controlsOpenRef.current) scheduleAutoHide();
   }
 
-  function handleMiniTogglePlay() {
+  function handleTogglePlayOrReplay() {
     const player = playerRef.current;
     if (!player) return;
 
@@ -1032,34 +1102,347 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
       if (state === 0 || isEnded) {
         player.seekTo?.(0, true);
-        if (autoMuted) {
-          player.unMute();
-          player.setVolume(100);
-          setAutoMuted(false);
-        }
+        ensureUnmuted(player);
         player.playVideo();
         setIsEnded(false);
+        setCurrentSec(0);
         setProgressPct(0);
         setIsPlaying(true);
+        if (controlsOpenRef.current) scheduleAutoHide();
         return;
       }
 
       if (state === 1 || state === 3) {
         player.pauseVideo();
         setIsPlaying(false);
+        clearAutoHideTimer();
         syncProgress();
       } else {
-        if (autoMuted) {
-          player.unMute();
-          player.setVolume(100);
-          setAutoMuted(false);
-        }
+        ensureUnmuted(player);
         player.playVideo();
         setIsEnded(false);
         setIsPlaying(true);
+        if (controlsOpenRef.current) scheduleAutoHide();
       }
     } catch {
       // Ignore
+    }
+  }
+
+  function handleCycleSpeed() {
+    const player = playerRef.current;
+    const idx = PLAYBACK_RATES.indexOf(playbackRate);
+    const nextRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
+    setPlaybackRate(nextRate);
+    try {
+      player?.setPlaybackRate?.(nextRate);
+    } catch {
+      // Ignore
+    }
+    scheduleAutoHide();
+  }
+
+  async function handleToggleFullscreen() {
+    const fsDoc = document as FullscreenDocument;
+    if (fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement) {
+      try {
+        if (fsDoc.exitFullscreen) {
+          await fsDoc.exitFullscreen();
+        } else if (fsDoc.webkitExitFullscreen) {
+          fsDoc.webkitExitFullscreen();
+        }
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const wrapper = frameWrapperRef.current as FullscreenElement | null;
+    if (wrapper?.requestFullscreen) {
+      try {
+        await wrapper.requestFullscreen();
+        return;
+      } catch {
+        // Fall through to native controls
+      }
+    } else if (wrapper?.webkitRequestFullscreen) {
+      try {
+        wrapper.webkitRequestFullscreen();
+        return;
+      } catch {
+        // Fall through to native controls
+      }
+    }
+
+    // iPhone Safari fallback: hand control straight to YouTube's built-in fullscreen button
+    setControlsOpen(false);
+    setNativePassThrough(true);
+  }
+
+  function seekByDelta(deltaSec: number) {
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      const duration =
+        durationRef.current ||
+        (typeof player.getDuration === "function" ? player.getDuration() : 0);
+      const current =
+        typeof player.getCurrentTime === "function"
+          ? player.getCurrentTime()
+          : 0;
+      const target = Math.max(
+        0,
+        duration > 0 ? Math.min(duration - 0.5, current + deltaSec) : current + deltaSec
+      );
+      player.seekTo?.(target, true);
+      setCurrentSec(target);
+      if (duration > 0) {
+        setProgressPct(Math.min(100, Math.max(0, (target / duration) * 100)));
+      }
+      setIsEnded(false);
+
+      if (seekBadgeTimerRef.current !== null) {
+        window.clearTimeout(seekBadgeTimerRef.current);
+      }
+      setSeekBadge({
+        side: deltaSec < 0 ? "left" : "right",
+        label: deltaSec < 0 ? "-10s" : "+10s",
+      });
+      seekBadgeTimerRef.current = window.setTimeout(() => {
+        seekBadgeTimerRef.current = null;
+        setSeekBadge(null);
+      }, 650);
+    } catch {
+      // Ignore
+    }
+  }
+
+  function updateScrubPosition(clientX: number) {
+    const bar = scrubBarRef.current;
+    const duration = durationRef.current;
+    if (!bar || duration <= 0) return;
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const targetSec = ratio * duration;
+    scrubTargetSecRef.current = targetSec;
+    setCurrentSec(targetSec);
+    setProgressPct(ratio * 100);
+  }
+
+  function handleScrubPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    e.stopPropagation();
+    scrubbingRef.current = true;
+    clearAutoHideTimer();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    updateScrubPosition(e.clientX);
+  }
+
+  function handleScrubPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!scrubbingRef.current) return;
+    e.stopPropagation();
+    updateScrubPosition(e.clientX);
+  }
+
+  function handleScrubPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!scrubbingRef.current) return;
+    e.stopPropagation();
+    scrubbingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    try {
+      playerRef.current?.seekTo?.(scrubTargetSecRef.current, true);
+      setIsEnded(false);
+    } catch {
+      // Ignore
+    }
+    scheduleAutoHide();
+  }
+
+  function handleDockTap(clientX: number) {
+    const rect = frameWrapperRef.current?.getBoundingClientRect();
+    const relX =
+      rect && rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+    const side: TapSide =
+      relX < 0.33 ? "left" : relX > 0.67 ? "right" : "center";
+
+    const now = performance.now();
+    const prev = lastTapRef.current;
+
+    if (
+      side !== "center" &&
+      prev.side === side &&
+      now - prev.time < DOUBLE_TAP_WINDOW_MS
+    ) {
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapRef.current = { time: 0, side: "center" };
+      seekByDelta(side === "left" ? -10 : 10);
+      return;
+    }
+
+    lastTapRef.current = { time: now, side };
+
+    const toggleHud = () => {
+      setControlsOpen((open) => {
+        const next = !open;
+        if (next) {
+          syncProgress();
+          scheduleAutoHide();
+        } else {
+          clearAutoHideTimer();
+        }
+        return next;
+      });
+    };
+
+    if (side === "center") {
+      toggleHud();
+      return;
+    }
+
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+    }
+    tapTimerRef.current = window.setTimeout(() => {
+      tapTimerRef.current = null;
+      toggleHud();
+    }, DOUBLE_TAP_WINDOW_MS);
+  }
+
+  // --- Drag down ANYWHERE on the docked video to turn into floating mini-player ---
+  const onDockDragStart = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+    if (modeRef.current !== "docked" || !videoRef.current) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+
+    if (snapBackTimerRef.current !== null) {
+      window.clearTimeout(snapBackTimerRef.current);
+      snapBackTimerRef.current = null;
+    }
+
+    const now = performance.now();
+    dockDragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: now,
+      velocityY: 0,
+      dy: 0,
+      moved: false,
+    };
+
+    const el = frameWrapperRef.current;
+    if (el) {
+      el.style.transition = "none";
+      el.style.transformOrigin = "center top";
+      el.style.willChange = "transform, border-radius";
+    }
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture isn't supported
+    }
+  }, []);
+
+  const onDockDragMove = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      const drag = dockDragRef.current;
+      if (!drag.active) return;
+
+      const rawDx = e.clientX - drag.startX;
+      const rawDy = e.clientY - drag.startY;
+      const dy = Math.max(0, rawDy);
+      const dx = rawDx * 0.25;
+
+      const now = performance.now();
+      const dt = now - drag.lastTime;
+      if (dt > 0) {
+        drag.velocityY = (e.clientY - drag.lastY) / dt;
+      }
+      drag.lastY = e.clientY;
+      drag.lastTime = now;
+      drag.dy = dy;
+
+      if (!drag.moved && dy > 8 && dy >= Math.abs(rawDx) * 0.7) {
+        drag.moved = true;
+        setDockDragging(true);
+        setControlsOpen(false);
+        clearAutoHideTimer();
+      }
+
+      const el = frameWrapperRef.current;
+      if (el && drag.moved) {
+        const progress = Math.min(1, dy / 260);
+        const scale = 1 - progress * 0.42;
+        const radius = Math.round(progress * 18);
+        el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${scale})`;
+        el.style.borderRadius = `${radius}px`;
+        el.style.boxShadow =
+          progress > 0.04 ? "0 16px 40px rgba(0, 0, 0, 0.68)" : "";
+      }
+    },
+    [clearAutoHideTimer]
+  );
+
+  function finishDockDrag(
+    e: ReactPointerEvent<HTMLElement>,
+    cancelled: boolean
+  ) {
+    const drag = dockDragRef.current;
+    if (!drag.active) return;
+
+    const { dy, velocityY, moved } = drag;
+    drag.active = false;
+    drag.moved = false;
+    drag.dy = 0;
+    drag.velocityY = 0;
+
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+
+    const shouldMinimize =
+      !cancelled &&
+      moved &&
+      (dy >= DOCK_MINIMIZE_DISTANCE ||
+        (dy >= DOCK_MINIMIZE_FLICK_DISTANCE &&
+          velocityY >= DOCK_MINIMIZE_FLICK_VELOCITY));
+
+    if (shouldMinimize) {
+      minimizeToCorner();
+      return;
+    }
+
+    const el = frameWrapperRef.current;
+    if (el && moved) {
+      el.style.transition =
+        "transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1), border-radius 220ms ease, box-shadow 220ms ease";
+      el.style.transform = "translate3d(0, 0, 0) scale(1)";
+      el.style.borderRadius = "";
+      el.style.boxShadow = "";
+      snapBackTimerRef.current = window.setTimeout(() => {
+        snapBackTimerRef.current = null;
+        clearInlineDockStyles();
+        setDockDragging(false);
+      }, 230);
+    } else {
+      clearInlineDockStyles();
+      setDockDragging(false);
+      if (!cancelled && !moved) {
+        handleDockTap(e.clientX);
+      }
     }
   }
 
@@ -1178,10 +1561,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         minimizeToCorner,
         toggleExternalPip,
         closePlayer,
-        onDockDragStart,
-        onDockDragMove,
-        onDockDragEnd,
-        onDockDragCancel,
       }}
     >
       {children}
@@ -1194,31 +1573,254 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       >
         <div ref={playerHostRef} className="h-full w-full" />
 
-        {/* Narrow centered top-edge swipe zone so pulling down from top of video works too */}
-        {isDockedVisible && (
+        {/* Docked full-video gesture surface: drag down ANYWHERE to minimize */}
+        {isDockedVisible && !nativePassThrough && (
           <div
-            aria-hidden="true"
+            role="presentation"
             onPointerDown={onDockDragStart}
             onPointerMove={onDockDragMove}
-            onPointerUp={onDockDragEnd}
-            onPointerCancel={onDockDragCancel}
-            className="absolute left-1/4 right-1/4 top-0 z-20 h-7 cursor-grab touch-none select-none active:cursor-grabbing"
+            onPointerUp={(e) => finishDockDrag(e, false)}
+            onPointerCancel={(e) => finishDockDrag(e, true)}
+            className="absolute inset-0 z-10 cursor-grab touch-none select-none active:cursor-grabbing"
           />
         )}
 
-        {/* Docked controls: unmute & autoplay countdown */}
-        {isDockedVisible && autoMuted && (
-          <button
-            type="button"
-            onClick={handleUnmute}
-            className="absolute left-3 top-3 z-20 rounded-full bg-black/80 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur transition hover:bg-black"
+        {/* Double-tap seek ripple badge */}
+        {isDockedVisible && seekBadge && (
+          <div
+            className={`pointer-events-none absolute top-1/2 z-20 flex h-14 w-14 -translate-y-1/2 items-center justify-center rounded-full bg-black/65 text-xs font-semibold text-white backdrop-blur-sm ${
+              seekBadge.side === "left" ? "left-6" : "right-6"
+            }`}
           >
-            Tap to unmute
-          </button>
+            {seekBadge.label}
+          </div>
         )}
 
+        {/* When native YouTube controls are temporarily exposed */}
+        {isDockedVisible && nativePassThrough && (
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-3">
+            {needsDirectTap ? (
+              <div className="rounded-full bg-black/75 px-3.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
+                Tap video to play with sound
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setNativePassThrough(false)}
+                className="pointer-events-auto rounded-full bg-black/75 px-3.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm transition hover:bg-black/90 active:scale-95"
+              >
+                Drag mode
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Docked custom controls overlay (empty area lets drags pass straight through) */}
+        {isDockedVisible && !nativePassThrough && controlsOpen && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-black/35">
+            {/* Top row */}
+            <div className="flex items-center justify-end gap-2 px-3 pt-2.5">
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleMute();
+                }}
+                aria-label={isMuted ? "Unmute" : "Mute"}
+                className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
+              >
+                {isMuted ? (
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                    <path d="M23 9l-6 6M17 9l6 6" />
+                  </svg>
+                ) : (
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                  </svg>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setControlsOpen(false);
+                  clearAutoHideTimer();
+                  setNativePassThrough(true);
+                }}
+                className="pointer-events-auto flex h-8 items-center rounded-full bg-black/60 px-2.5 text-[11px] font-medium text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-95"
+              >
+                YT UI
+              </button>
+            </div>
+
+            {/* Center Play / Pause / Replay */}
+            <div className="flex items-center justify-center">
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleTogglePlayOrReplay();
+                }}
+                aria-label={
+                  isEnded
+                    ? "Replay video"
+                    : isPlaying
+                      ? "Pause video"
+                      : "Play video"
+                }
+                className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
+              >
+                {isEnded ? (
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-6 w-6"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
+                ) : isPlaying ? (
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-6 w-6"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <rect x="6.5" y="5" width="4" height="14" rx="1" />
+                    <rect x="13.5" y="5" width="4" height="14" rx="1" />
+                  </svg>
+                ) : (
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-6 w-6 translate-x-[1px]"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path d="M8 5.5v13l10.5-6.5L8 5.5z" />
+                  </svg>
+                )}
+              </button>
+            </div>
+
+            {/* Bottom bar: time, speed, fullscreen, interactive scrub bar */}
+            <div className="space-y-0.5 bg-gradient-to-t from-black/75 via-black/35 to-transparent px-3 pb-2 pt-4">
+              <div className="flex items-center justify-between text-[11px] font-medium text-white tabular-nums">
+                <span>
+                  {formatTime(currentSec)}
+                  <span className="text-zinc-300">
+                    {" "}
+                    / {formatTime(durationSec)}
+                  </span>
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCycleSpeed();
+                    }}
+                    className="pointer-events-auto rounded-md bg-black/50 px-2 py-0.5 text-[11px] font-semibold text-white transition hover:bg-black/75 active:scale-95"
+                  >
+                    {playbackRate}×
+                  </button>
+
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleFullscreen();
+                    }}
+                    aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                    className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-md bg-black/50 text-white transition hover:bg-black/75 active:scale-90"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-4 w-4"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      {isFullscreen ? (
+                        <>
+                          <path d="M9 3v4a2 2 0 0 1-2 2H3" />
+                          <path d="M15 3v4a2 2 0 0 0 2 2h4" />
+                          <path d="M9 21v-4a2 2 0 0 0-2-2H3" />
+                          <path d="M15 21v-4a2 2 0 0 1 2-2h4" />
+                        </>
+                      ) : (
+                        <>
+                          <path d="M3 9V5a2 2 0 0 1 2-2h4" />
+                          <path d="M21 9V5a2 2 0 0 0-2-2h-4" />
+                          <path d="M3 15v4a2 2 0 0 0 2 2h4" />
+                          <path d="M21 15v4a2 2 0 0 1-2 2h-4" />
+                        </>
+                      )}
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                ref={scrubBarRef}
+                onPointerDown={handleScrubPointerDown}
+                onPointerMove={handleScrubPointerMove}
+                onPointerUp={handleScrubPointerUp}
+                onPointerCancel={handleScrubPointerUp}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto relative flex h-6 w-full cursor-pointer touch-none items-center"
+              >
+                <div className="h-[3px] w-full rounded-full bg-white/30">
+                  <div
+                    className="relative h-full rounded-full bg-[#ff0000]"
+                    style={{ width: `${progressPct}%` }}
+                  >
+                    <span className="absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 translate-x-1/2 rounded-full bg-[#ff0000] shadow" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Autoplay countdown */}
         {isDockedVisible && countdown !== null && video?.nextVideoId && (
-          <div className="absolute bottom-4 right-4 z-20 max-w-xs space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5 text-white shadow-xl backdrop-blur">
+          <div className="absolute bottom-4 right-4 z-30 max-w-xs space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5 text-white shadow-xl backdrop-blur">
             <p className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
               Up next in {countdown}s
             </p>
@@ -1274,7 +1876,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
-                handleMiniTogglePlay();
+                handleTogglePlayOrReplay();
               }}
               aria-label={
                 isEnded
@@ -1345,13 +1947,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </svg>
             </button>
 
-            {autoMuted && (
+            {isMuted && (
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleUnmute();
+                  handleToggleMute();
                 }}
                 className="absolute bottom-2.5 left-2 z-20 rounded-full bg-black/70 px-2.5 py-1 text-[10px] font-medium text-white backdrop-blur-sm"
               >
