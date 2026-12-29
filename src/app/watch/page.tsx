@@ -13,10 +13,10 @@ import {
   textOf,
 } from "@/lib/innertube";
 import { fetchApiWatch, hasYouTubeApiKey } from "@/lib/youtube-api";
+import { InfiniteUpNext } from "@/components/InfiniteUpNext";
 import { WatchActions } from "@/components/WatchActions";
 import { WatchMetaSync } from "@/components/WatchMetaSync";
 import { WatchPlayer } from "@/components/WatchPlayer";
-import { VideoCard } from "@/components/VideoCard";
 
 export const dynamic = "force-dynamic";
 
@@ -164,7 +164,7 @@ const getWatchData = cache(async (videoId: string): Promise<WatchData> => {
     const related = watchNext
       .map((n) => mapNodeToVideo(n))
       .filter((v): v is YouTubeVideo => Boolean(v && v.id !== video.id))
-      .slice(0, 12);
+      .slice(0, 20);
 
     const result: WatchData = {
       video,
@@ -301,16 +301,13 @@ async function WatchRelatedSection({ videoId }: { videoId: string }) {
   }
 
   return (
-    <aside className="space-y-4 px-3 sm:px-0">
-      <h2 className="text-sm font-bold text-white">Up next</h2>
-      <div className="grid grid-cols-1 gap-5">
-        {related.length > 0 ? (
-          related.map((rel) => <VideoCard key={rel.id} video={rel} />)
-        ) : (
-          <p className="text-xs text-zinc-400">No related videos loaded.</p>
-        )}
-      </div>
-    </aside>
+    <InfiniteUpNext
+      key={video.id}
+      videoId={video.id}
+      videoTitle={video.title}
+      channelTitle={video.channelTitle}
+      initialVideos={related}
+    />
   );
 }
 
