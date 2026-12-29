@@ -22,10 +22,16 @@ export function WatchPlayer({
   const {
     activeVideoId,
     mode,
+    autoplay,
+    isMuted,
+    supportsExternalPip,
     dockDragging,
     registerWatchSlot,
     updateActiveMeta,
     unregisterWatchSlot,
+    toggleAutoplay,
+    toggleMute,
+    minimizeToCorner,
     toggleExternalPip,
   } = useMiniPlayer();
 
@@ -71,7 +77,8 @@ export function WatchPlayer({
     updateActiveMeta,
   ]);
 
-  const inExternalPip = activeVideoId === videoId && mode === "external";
+  const isCurrent = activeVideoId === videoId;
+  const inExternalPip = isCurrent && mode === "external";
 
   return (
     <div className="-mt-3 sm:mt-0">
@@ -120,9 +127,123 @@ export function WatchPlayer({
         </div>
       </div>
 
+      {/* Controls cleanly below the player so nothing collides with YouTube's UI */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2.5 sm:px-0">
+        <div className="flex items-center gap-2">
+          {isCurrent && isMuted && (
+            <button
+              type="button"
+              onClick={toggleMute}
+              className="flex items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-semibold text-black transition hover:bg-zinc-200 active:scale-95"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path d="M23 9l-6 6M17 9l6 6" />
+              </svg>
+              <span>Unmute</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={minimizeToCorner}
+            disabled={!isCurrent}
+            className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95 disabled:opacity-50"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              className="h-3.5 w-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+            <span>Mini</span>
+          </button>
+
+          {supportsExternalPip && (
+            <button
+              type="button"
+              onClick={toggleExternalPip}
+              disabled={!isCurrent}
+              className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95 disabled:opacity-50"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <rect
+                  x="12"
+                  y="12"
+                  width="7"
+                  height="5"
+                  rx="1"
+                  fill="currentColor"
+                  stroke="none"
+                />
+              </svg>
+              <span>PiP</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoplay}
+            onClick={toggleAutoplay}
+            className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95"
+          >
+            <span>Auto</span>
+            <span
+              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                autoplay ? "bg-[#ff0000]" : "bg-white/25"
+              }`}
+            >
+              <span
+                className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${
+                  autoplay ? "translate-x-3.5" : "translate-x-0.5"
+                }`}
+              />
+            </span>
+          </button>
+
+          <a
+            href={`https://www.youtube.com/watch?v=${videoId}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95"
+          >
+            <span>YouTube</span>
+          </a>
+        </div>
+      </div>
+
       {embedHintBlocked && (
         <p className="px-3 pt-2 text-xs text-[#aaaaaa] sm:px-0">
-          YouTube may restrict embedding for this video if the uploader disabled embeds.
+          YouTube may restrict embedding for this video if the uploader disabled
+          embeds.
         </p>
       )}
     </div>
