@@ -182,32 +182,24 @@ const getWatchData = cache(async (videoId: string): Promise<WatchData> => {
 
 function WatchInfoSkeleton() {
   return (
-    <div className="animate-pulse space-y-4 px-3 sm:px-0">
+    <div className="animate-pulse space-y-3 px-3 sm:px-0">
       <div className="space-y-2">
         <div className="h-5 w-11/12 rounded bg-zinc-800" />
-        <div className="h-5 w-2/3 rounded bg-zinc-800" />
+        <div className="h-3.5 w-2/3 rounded bg-zinc-800" />
       </div>
 
       <div className="flex items-center gap-3">
-        <div className="h-10 w-10 shrink-0 rounded-full bg-zinc-800" />
+        <div className="h-9 w-9 shrink-0 rounded-full bg-zinc-800" />
         <div className="flex-1 space-y-1.5">
-          <div className="h-3.5 w-36 rounded bg-zinc-800" />
-          <div className="h-3 w-24 rounded bg-zinc-800" />
+          <div className="h-3.5 w-32 rounded bg-zinc-800" />
         </div>
-        <div className="h-9 w-20 rounded-full bg-zinc-800" />
+        <div className="h-8 w-20 rounded-full bg-zinc-800" />
       </div>
 
       <div className="flex gap-2 overflow-hidden">
-        <div className="h-9 w-24 shrink-0 rounded-full bg-zinc-800" />
-        <div className="h-9 w-28 shrink-0 rounded-full bg-zinc-800" />
-        <div className="h-9 w-24 shrink-0 rounded-full bg-zinc-800" />
-        <div className="h-9 w-24 shrink-0 rounded-full bg-zinc-800" />
-      </div>
-
-      <div className="space-y-2 rounded-xl bg-zinc-900 p-3.5">
-        <div className="h-3 w-48 rounded bg-zinc-800" />
-        <div className="h-3 w-full rounded bg-zinc-800" />
-        <div className="h-3 w-5/6 rounded bg-zinc-800" />
+        <div className="h-8 w-20 shrink-0 rounded-full bg-zinc-800" />
+        <div className="h-8 w-24 shrink-0 rounded-full bg-zinc-800" />
+        <div className="h-8 w-20 shrink-0 rounded-full bg-zinc-800" />
       </div>
     </div>
   );
@@ -331,8 +323,8 @@ export default async function WatchPage({ searchParams }: WatchPageProps) {
   const initialThumb = `https://i.ytimg.com/vi/${v}/hqdefault.jpg`;
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-      <div className="space-y-4 lg:col-span-2">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-6">
+      <div className="space-y-3 lg:col-span-2">
         <WatchPlayer
           videoId={v}
           title="Loading video…"
