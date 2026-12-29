@@ -85,7 +85,6 @@ export function WatchActions({
 
   return (
     <div className="space-y-2.5 px-3 sm:space-y-3 sm:px-0">
-      {/* Compact title + inline stats row (matches YouTube mobile density) */}
       <div className="space-y-1">
         <h1
           onClick={() => setExpanded((prev) => !prev)}
@@ -137,7 +136,6 @@ export function WatchActions({
         </div>
       </div>
 
-      {/* Single-row channel avatar + Follow + compact action icons */}
       <div className="flex items-center justify-between gap-2 pt-0.5">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           {channel ? (
@@ -159,7 +157,6 @@ export function WatchActions({
             <div className="h-8 w-8 shrink-0 rounded-full bg-zinc-800 sm:h-10 sm:w-10" />
           )}
 
-          {/* Full channel name & subscribers shown on larger screens */}
           <div className="hidden min-w-0 sm:block">
             {channel ? (
               <Link
@@ -316,35 +313,9 @@ export function WatchActions({
               {copied ? "Copied!" : "Copy link"}
             </span>
           </button>
-
-          <a
-            href={`https://www.youtube.com/watch?v=${video.id}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="Open on YouTube"
-            title="Open on YouTube"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-zinc-800/90 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-90 sm:w-auto sm:gap-1.5 sm:px-3.5"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              className="h-[18px] w-[18px] shrink-0"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M14 5h5v5" />
-              <path d="M19 5 10 14" />
-              <path d="M19 14v3a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3" />
-            </svg>
-            <span className="hidden sm:inline">YouTube</span>
-          </a>
         </div>
       </div>
 
-      {/* Expandable description panel (only takes space when opened) */}
       {expanded && (
         <div className="space-y-2 rounded-xl bg-zinc-900 p-3.5 text-left">
           <div className="flex flex-wrap items-center justify-between gap-2">
