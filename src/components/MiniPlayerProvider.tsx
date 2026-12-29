@@ -447,9 +447,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         const state = player.getPlayerState();
         if (state === 1 || state === 3) return;
 
-        // If strict mobile browsers still block unmuted autoplay on the first
-        // load, fall back to muted autoplay so the video starts moving right
-        // away and unmute cleanly on the user's first tap.
+        // Try muted autoplay automatically so mobile starts moving immediately
+        // without flashing YouTube's paused screen.
         if (!mutedFallbackTriedRef.current && !userMutedRef.current) {
           mutedFallbackTriedRef.current = true;
           autoMutedRef.current = true;
@@ -464,21 +463,25 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             if (pipWindowRef.current && !pipWindowRef.current.closed) return;
             try {
               const retryState = playerRef.current.getPlayerState();
-              if (retryState !== 1 && retryState !== 3) {
+              // Only expose direct iframe tap if genuinely unstarted/paused/cued
+              // (avoid tripping during slow buffering state 3).
+              if (retryState === -1 || retryState === 2 || retryState === 5) {
                 setNeedsDirectTap(true);
               }
             } catch {
               // Ignore if settling
             }
-          }, 1200);
+          }, 2200);
           return;
         }
 
-        setNeedsDirectTap(true);
+        if (state === -1 || state === 2 || state === 5) {
+          setNeedsDirectTap(true);
+        }
       } catch {
         // Ignore if settling
       }
-    }, 900);
+    }, 1400);
   }, [clearAutoplayTimers]);
 
   const syncProgress = useCallback(() => {
@@ -771,8 +774,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
       const current = videoRef.current;
 
-      // Clicking the card of the video that is already loaded: unlock sound / resume
-      // without restarting playback from 0.
       if (current?.videoId === meta.videoId) {
         if (autoMutedRef.current) {
           unmuteFromUserGesture();
@@ -824,7 +825,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         nextVideoTitle: meta.nextVideoTitle,
       };
 
-      // Update ref synchronously so unmount of the previous WatchPlayer ignores it
       videoRef.current = nextMeta;
       setVideo(nextMeta);
       setAutoMuted(false);
@@ -840,7 +840,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       setNeedsDirectTap(false);
       setSeekBadge(null);
 
-      // If no warm iframe is mounted yet, pre-warm offscreen while /watch loads
       if (window.location.pathname !== "/watch" && modeRef.current === "docked") {
         prewarmTimerRef.current = window.setTimeout(() => {
           prewarmTimerRef.current = null;
@@ -1197,11 +1196,24 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 setIsPlaying(false);
                 clearAutoHideTimer();
                 syncProgress();
+                if (
+                  hasStartedRef.current &&
+                  modeRef.current === "docked" &&
+                  !nativeControlsRef.current
+                ) {
+                  setControlsOpen(true);
+                }
               } else if (event.data === 0) {
                 setIsPlaying(false);
                 setIsEnded(true);
                 setProgressPct(100);
                 clearAutoHideTimer();
+                if (
+                  modeRef.current === "docked" &&
+                  !nativeControlsRef.current
+                ) {
+                  setControlsOpen(true);
+                }
               } else if (event.data === 5) {
                 setIsPlaying(false);
                 setIsEnded(false);
@@ -1255,7 +1267,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   ]);
 
   // Fallback warm switch when video changes outside a VideoCard / player tap
-  // (e.g. browser Back/Forward or pasted link in the search bar)
   useEffect(() => {
     if (!activeVideoId) return;
     if (!mountedVideoIdRef.current || mountedVideoIdRef.current === activeVideoId) {
@@ -1347,7 +1358,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     }, 1000);
 
     return () => window.clearTimeout(timer);
-  }, [countdown, autoplay, video?.nextVideoId, video?.nextVideoTitle, mode, switchVideoInGesture]);
+  }, [
+    countdown,
+    autoplay,
+    video?.nextVideoId,
+    video?.nextVideoTitle,
+    mode,
+    switchVideoInGesture,
+  ]);
 
   const toggleAutoplay = useCallback(() => {
     setAutoplay((prev) => {
@@ -2048,6 +2066,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       ? `https://i.ytimg.com/vi/${activeVideoId}/hqdefault.jpg`
       : "");
 
+  // Cover YouTube's built-in paused/unstarted/"More videos" overlay whenever
+  // the player isn't actively playing. Instant hide on pause/end, smooth fade on play.
+  const showCoverPoster = Boolean(
+    (isDockedVisible || isMiniVisible) &&
+      posterUrl &&
+      !showPassThrough &&
+      (!hasStarted || !isPlaying || isEnded)
+  );
+
   const wrapperClassName = isMiniVisible
     ? `fixed z-[45] aspect-video w-[46vw] min-w-[180px] max-w-[232px] overflow-hidden rounded-xl bg-black shadow-[0_10px_28px_rgba(0,0,0,0.65)] ring-1 ring-white/10 sm:w-[272px] sm:max-w-none md:w-[320px] ${CORNER_CLASSES[corner]}`
     : isDockedVisible && isMobileViewport
@@ -2104,7 +2131,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       >
         <div ref={playerHostRef} className="h-full w-full" />
 
-        {/* Instant thumbnail poster until playback starts */}
+        {/* Opaque cover while loading, paused, or ended — hides YouTube's built-in screen */}
         {(isDockedVisible || isMiniVisible) && posterUrl && !showPassThrough && (
           <img
             src={posterUrl}
@@ -2113,18 +2140,41 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             decoding="async"
             fetchPriority="high"
             aria-hidden="true"
-            className={`pointer-events-none absolute inset-0 z-[5] h-full w-full object-cover transition-opacity duration-200 ${
-              hasStarted ? "opacity-0" : "opacity-100"
+            className={`pointer-events-none absolute inset-0 z-[5] h-full w-full object-cover ${
+              showCoverPoster
+                ? "opacity-100 transition-none"
+                : "opacity-0 transition-opacity duration-150"
             }`}
           />
         )}
 
         {/* Buffering spinner before first frame */}
         {isDockedVisible && !hasStarted && !showPassThrough && !controlsOpen && (
-          <div className="pointer-events-none absolute inset-0 z-[12] flex items-center justify-center bg-black/20">
+          <div className="pointer-events-none absolute inset-0 z-[12] flex items-center justify-center bg-black/25">
             <span className="h-10 w-10 animate-spin rounded-full border-2 border-white/25 border-t-white" />
           </div>
         )}
+
+        {/* Single quiet play badge if paused and HUD is hidden */}
+        {isDockedVisible &&
+          !showPassThrough &&
+          !controlsOpen &&
+          hasStarted &&
+          !isPlaying &&
+          !isEnded && (
+            <div className="pointer-events-none absolute inset-0 z-[12] flex items-center justify-center bg-black/35">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px]">
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-7 w-7 translate-x-[1.5px]"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path d="M8 5.5v13l10.5-6.5L8 5.5z" />
+                </svg>
+              </div>
+            </div>
+          )}
 
         {/* Gesture surface for drag-to-minimize, double-tap seek, and tap-to-unmute */}
         {isDockedVisible && !showPassThrough && (
@@ -2196,9 +2246,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Docked controls overlay */}
+        {/* Docked controls overlay — single clean button set */}
         {isDockedVisible && !showPassThrough && controlsOpen && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-b from-black/55 via-black/15 to-black/60">
+          <div
+            className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between ${
+              showCoverPoster
+                ? "bg-black/45"
+                : "bg-gradient-to-b from-black/55 via-black/15 to-black/60"
+            }`}
+          >
             <div className="flex items-center justify-between px-2.5 pt-2">
               <button
                 type="button"
