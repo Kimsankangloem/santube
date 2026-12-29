@@ -9,6 +9,7 @@ import {
   type YouTubeVideo,
 } from "@/lib/youtube";
 import { isVideoSaved, toggleVideo } from "@/lib/storage";
+import { useMiniPlayer } from "./MiniPlayerProvider";
 
 export function VideoCard({
   video,
@@ -19,6 +20,7 @@ export function VideoCard({
   compact?: boolean;
   layout?: "grid" | "row";
 }) {
+  const { playVideoInGesture } = useMiniPlayer();
   const [fav, setFav] = useState(false);
   const [later, setLater] = useState(false);
 
@@ -44,6 +46,26 @@ export function VideoCard({
     setLater(toggleVideo("later", video));
   }
 
+  function onCardClick(e: React.MouseEvent<HTMLAnchorElement>) {
+    if (
+      e.defaultPrevented ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.shiftKey ||
+      e.altKey ||
+      e.button !== 0
+    ) {
+      return;
+    }
+    playVideoInGesture({
+      videoId: video.id,
+      title: video.title,
+      thumbnailUrl:
+        video.thumbnailUrl ||
+        `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`,
+    });
+  }
+
   const duration = video.isLive ? "LIVE" : formatDuration(video.durationSec);
   const viewsPart =
     video.viewCount > 0 ? `${formatCount(video.viewCount)} views` : "";
@@ -56,6 +78,7 @@ export function VideoCard({
     return (
       <Link
         href={`/watch?v=${video.id}`}
+        onClick={onCardClick}
         className="group flex w-full flex-col gap-3 sm:flex-row sm:items-start sm:gap-4"
       >
         <div className="relative aspect-video w-full shrink-0 self-start overflow-hidden bg-zinc-900 sm:w-80 sm:rounded-xl md:w-96">
@@ -146,6 +169,7 @@ export function VideoCard({
   return (
     <Link
       href={`/watch?v=${video.id}`}
+      onClick={onCardClick}
       className={`group flex flex-col ${
         compact ? "w-56 shrink-0 sm:w-60" : "w-full"
       }`}
