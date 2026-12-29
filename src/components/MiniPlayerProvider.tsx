@@ -19,6 +19,7 @@ interface YTPlayerInstance {
   pauseVideo: () => void;
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime: () => number;
+  getDuration: () => number;
   mute: () => void;
   unMute: () => void;
   isMuted: () => boolean;
@@ -145,9 +146,9 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
   return ytApiPromise;
 }
 
-const CORNER_CLASSES = {
-  br: "bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-3 md:bottom-5 md:right-5",
-  bl: "bottom-[calc(4.75rem+env(safe-area-inset-bottom))] left-3 md:bottom-5 md:left-5",
+const CORNER_CLASSES: Record<Corner, string> = {
+  br: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] right-3 md:bottom-5 md:right-5",
+  bl: "bottom-[calc(4.25rem+env(safe-area-inset-bottom))] left-3 md:bottom-5 md:left-5",
   tr: "top-[calc(4rem+env(safe-area-inset-top))] right-3 md:top-[4.5rem] md:right-5",
   tl: "top-[calc(4rem+env(safe-area-inset-top))] left-3 md:top-[4.5rem] md:left-5",
 };
@@ -158,13 +159,14 @@ const DOCK_MINIMIZE_FLICK_VELOCITY = 0.45;
 
 export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-
   const [video, setVideo] = useState<MiniPlayerVideo | null>(null);
   const [mode, setMode] = useState<PlayerMode>("docked");
   const [corner, setCorner] = useState<Corner>("br");
   const [slotRect, setSlotRect] = useState<SlotRect | null>(null);
   const [autoplay, setAutoplay] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isEnded, setIsEnded] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
   const [autoMuted, setAutoMuted] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [supportsExternalPip, setSupportsExternalPip] = useState(false);
@@ -232,6 +234,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore storage errors
     }
+
     setSupportsExternalPip(
       typeof window.documentPictureInPicture?.requestWindow === "function"
     );
@@ -245,6 +248,36 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
     return () => window.clearTimeout(timer);
   }, []);
+
+  const syncProgress = useCallback(() => {
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      const duration =
+        typeof player.getDuration === "function" ? player.getDuration() : 0;
+      const current =
+        typeof player.getCurrentTime === "function"
+          ? player.getCurrentTime()
+          : 0;
+      if (duration > 0 && Number.isFinite(current)) {
+        const pct = Math.min(100, Math.max(0, (current / duration) * 100));
+        setProgressPct(pct);
+      }
+    } catch {
+      // Ignore if player is still settling
+    }
+  }, []);
+
+  // Poll progress smoothly for the mini-player bottom red bar
+  const activeVideoId = video?.videoId || null;
+
+  useEffect(() => {
+    if (mode !== "mini" || !activeVideoId) return;
+    syncProgress();
+    if (!isPlaying || isEnded) return;
+    const id = window.setInterval(syncProgress, 250);
+    return () => window.clearInterval(id);
+  }, [mode, activeVideoId, isPlaying, isEnded, syncProgress]);
 
   // Animate mini-player snapping smoothly into its corner
   useEffect(() => {
@@ -282,7 +315,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
     }
     document.addEventListener("click", handleDocumentClick, true);
-    return () => document.removeEventListener("click", handleDocumentClick, true);
+    return () =>
+      document.removeEventListener("click", handleDocumentClick, true);
   }, []);
 
   const clearInlineDockStyles = useCallback(() => {
@@ -339,7 +373,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     (el: HTMLDivElement) => {
       disconnectObservers();
       measureSlot();
-
       if (typeof ResizeObserver !== "undefined") {
         const ro = new ResizeObserver(() => measureSlot());
         ro.observe(el);
@@ -408,6 +441,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     setCountdown(null);
     setAutoMuted(false);
     setIsPlaying(false);
+    setIsEnded(false);
+    setProgressPct(0);
     setSlotRect(null);
     setMode("docked");
     setVideo(null);
@@ -431,11 +466,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       if (!isSameVideo) {
         if (pipWindowRef.current && !pipWindowRef.current.closed) {
           closeExternalPipWindow();
-          pipOpenedAtRef.current = 0;
         }
+        pipOpenedAtRef.current = 0;
         setCountdown(null);
         setAutoMuted(false);
         setIsPlaying(false);
+        setIsEnded(false);
+        setProgressPct(0);
         setVideo(meta);
         setMode("docked");
         return;
@@ -492,7 +529,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       pendingUnregisterTimerRef.current = window.setTimeout(() => {
         pendingUnregisterTimerRef.current = null;
         if (videoRef.current?.videoId !== videoId) return;
-
         if (window.location.pathname === "/watch") return;
 
         clearInlineDockStyles();
@@ -520,8 +556,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   );
 
   // Mount / destroy the single persistent YouTube iframe only when videoId changes
-  const activeVideoId = video?.videoId || null;
-
   useEffect(() => {
     const host = playerHostRef.current;
     if (!host) return;
@@ -547,6 +581,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     let hasStarted = false;
     setAutoMuted(false);
     setCountdown(null);
+    setIsEnded(false);
+    setProgressPct(0);
 
     const clearFallbackTimer = () => {
       if (fallbackTimerRef.current !== null) {
@@ -590,6 +626,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 if (state === 1) {
                   hasStarted = true;
                   setIsPlaying(true);
+                  setIsEnded(false);
+                  syncProgress();
                   return;
                 }
                 if (state !== 3) {
@@ -621,7 +659,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               if (event.data === 1) {
                 hasStarted = true;
                 setIsPlaying(true);
+                setIsEnded(false);
                 clearFallbackTimer();
+                syncProgress();
                 try {
                   if (!event.target.isMuted()) {
                     setAutoMuted(false);
@@ -629,12 +669,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 } catch {
                   // Ignore
                 }
-              } else if (
-                event.data === 2 ||
-                event.data === 0 ||
-                event.data === 5
-              ) {
+              } else if (event.data === 2) {
                 setIsPlaying(false);
+                syncProgress();
+              } else if (event.data === 0) {
+                setIsPlaying(false);
+                setIsEnded(true);
+                setProgressPct(100);
+              } else if (event.data === 5) {
+                setIsPlaying(false);
+                setIsEnded(false);
+                setProgressPct(0);
               }
 
               if (
@@ -668,7 +713,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }
       host.innerHTML = "";
     };
-  }, [activeVideoId]);
+  }, [activeVideoId, syncProgress]);
 
   useEffect(() => {
     if (countdown === null) return;
@@ -677,14 +722,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       setCountdown(null);
       return;
     }
+
     if (countdown <= 0) {
       setCountdown(null);
       router.push(`/watch?v=${nextId}`);
       return;
     }
+
     const timer = window.setTimeout(() => {
       setCountdown((prev) => (prev === null ? null : prev - 1));
     }, 1000);
+
     return () => window.clearTimeout(timer);
   }, [countdown, autoplay, video?.nextVideoId, mode, router]);
 
@@ -706,11 +754,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     clearInlineDockStyles();
     dockDragRef.current.active = false;
     setDockDragging(false);
-
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closeExternalPipWindow();
-      pipOpenedAtRef.current = 0;
     }
+    pipOpenedAtRef.current = 0;
     disconnectObservers();
     watchSlotRef.current = null;
     shouldPopMiniRef.current = true;
@@ -724,7 +771,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         router.push("/");
       }
     }
-  }, [clearInlineDockStyles, closeExternalPipWindow, disconnectObservers, router]);
+  }, [
+    clearInlineDockStyles,
+    closeExternalPipWindow,
+    disconnectObservers,
+    router,
+  ]);
 
   const toggleExternalPip = useCallback(async () => {
     const current = videoRef.current;
@@ -765,6 +817,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         width: 480,
         height: 270,
       });
+
       pipWindowRef.current = pipWin;
       pipStartSecRef.current = startSec;
       pipOpenedAtRef.current = Date.now();
@@ -796,8 +849,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       pipIframe.style.height = "100%";
       pipIframe.style.border = "0";
       pipIframe.style.display = "block";
-      pipWin.document.body.appendChild(pipIframe);
 
+      pipWin.document.body.appendChild(pipIframe);
       setCountdown(null);
       setMode("external");
 
@@ -878,9 +931,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const dt = now - drag.lastTime;
     if (dt > 0) {
       drag.velocityY = (e.clientY - drag.lastY) / dt;
-      drag.lastY = e.clientY;
-      drag.lastTime = now;
     }
+    drag.lastY = e.clientY;
+    drag.lastTime = now;
     drag.dy = dy;
 
     if (!drag.moved && dy > 6) {
@@ -939,11 +992,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         snapBackTimerRef.current = window.setTimeout(() => {
           snapBackTimerRef.current = null;
           clearInlineDockStyles();
+          setDockDragging(false);
         }, 230);
       } else {
         clearInlineDockStyles();
+        setDockDragging(false);
       }
-      setDockDragging(false);
     },
     [clearInlineDockStyles, minimizeToCorner]
   );
@@ -972,11 +1026,28 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   function handleMiniTogglePlay() {
     const player = playerRef.current;
     if (!player) return;
+
     try {
       const state = player.getPlayerState();
+
+      if (state === 0 || isEnded) {
+        player.seekTo?.(0, true);
+        if (autoMuted) {
+          player.unMute();
+          player.setVolume(100);
+          setAutoMuted(false);
+        }
+        player.playVideo();
+        setIsEnded(false);
+        setProgressPct(0);
+        setIsPlaying(true);
+        return;
+      }
+
       if (state === 1 || state === 3) {
         player.pauseVideo();
         setIsPlaying(false);
+        syncProgress();
       } else {
         if (autoMuted) {
           player.unMute();
@@ -984,6 +1055,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           setAutoMuted(false);
         }
         player.playVideo();
+        setIsEnded(false);
         setIsPlaying(true);
       }
     } catch {
@@ -1074,12 +1146,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const isMiniVisible = Boolean(video && mode === "mini");
 
   const wrapperClassName = isMiniVisible
-    ? `fixed z-[45] aspect-video w-[208px] overflow-hidden rounded-2xl bg-black shadow-[0_12px_36px_rgba(0,0,0,0.72)] ring-1 ring-white/15 sm:w-[272px] md:w-[320px] ${CORNER_CLASSES[corner]}`
+    ? `fixed z-[45] aspect-video w-[46vw] min-w-[180px] max-w-[232px] overflow-hidden rounded-xl bg-black shadow-[0_10px_28px_rgba(0,0,0,0.65)] ring-1 ring-white/10 sm:w-[272px] sm:max-w-none md:w-[320px] ${CORNER_CLASSES[corner]}`
     : isDockedVisible
-    ? `absolute overflow-hidden bg-black sm:rounded-xl ${
-        dockDragging ? "z-[45]" : "z-30"
-      }`
-    : "pointer-events-none fixed left-[-9999px] top-0 h-px w-px opacity-0";
+      ? `absolute overflow-hidden bg-black sm:rounded-xl ${
+          dockDragging ? "z-[45]" : "z-30"
+        }`
+      : "pointer-events-none fixed left-[-9999px] top-0 h-px w-px opacity-0";
 
   const wrapperStyle =
     isDockedVisible && slotRect
@@ -1114,7 +1186,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {/* Single persistent player container — never unmounts when switching pages */}
+      {/* Single persistent player container - never unmounts when switching pages */}
       <div
         ref={frameWrapperRef}
         style={wrapperStyle}
@@ -1176,7 +1248,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Mini-player drag/tap surface + overlay Pause/Play & Close buttons */}
+        {/* Mini-player drag/tap surface + YouTube-style overlay controls */}
         {isMiniVisible && (
           <>
             <div
@@ -1196,6 +1268,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               className="absolute inset-0 z-10 cursor-grab touch-none select-none active:cursor-grabbing"
             />
 
+            {/* Top-left: Play / Pause / Replay */}
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -1203,31 +1276,52 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 e.stopPropagation();
                 handleMiniTogglePlay();
               }}
-              aria-label={isPlaying ? "Pause video" : "Play video"}
-              className="absolute left-2 top-2 z-20 flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition hover:bg-black/75 active:scale-90"
+              aria-label={
+                isEnded
+                  ? "Replay video"
+                  : isPlaying
+                    ? "Pause video"
+                    : "Play video"
+              }
+              className="absolute left-2 top-2 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
             >
-              {isPlaying ? (
+              {isEnded ? (
                 <svg
                   viewBox="0 0 24 24"
-                  className="h-4 w-4"
+                  className="h-[18px] w-[18px]"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                  <path d="M3 3v5h5" />
+                </svg>
+              ) : isPlaying ? (
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-[18px] w-[18px]"
                   fill="currentColor"
                   aria-hidden="true"
                 >
-                  <rect x="6" y="5" width="4" height="14" rx="1" />
-                  <rect x="14" y="5" width="4" height="14" rx="1" />
+                  <rect x="6.5" y="5" width="4" height="14" rx="1" />
+                  <rect x="13.5" y="5" width="4" height="14" rx="1" />
                 </svg>
               ) : (
                 <svg
                   viewBox="0 0 24 24"
-                  className="h-4 w-4 translate-x-[1px]"
+                  className="h-[18px] w-[18px] translate-x-[1px]"
                   fill="currentColor"
                   aria-hidden="true"
                 >
-                  <path d="M7 5.5v13l11-6.5z" />
+                  <path d="M8 5.5v13l10.5-6.5L8 5.5z" />
                 </svg>
               )}
             </button>
 
+            {/* Top-right: Close (×) */}
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
@@ -1236,18 +1330,18 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 closePlayer();
               }}
               aria-label="Close mini-player"
-              className="absolute right-2 top-2 z-20 flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm transition hover:bg-black/75 active:scale-90"
+              className="absolute right-2 top-2 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-[2px] transition hover:bg-black/80 active:scale-90"
             >
               <svg
                 viewBox="0 0 24 24"
-                className="h-4 w-4"
+                className="h-[18px] w-[18px]"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="2.4"
+                strokeWidth="1.9"
                 strokeLinecap="round"
                 aria-hidden="true"
               >
-                <path d="M6 6l12 12M18 6 6 18" />
+                <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
               </svg>
             </button>
 
@@ -1259,11 +1353,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                   e.stopPropagation();
                   handleUnmute();
                 }}
-                className="absolute bottom-2 left-2 z-20 rounded-full bg-black/70 px-2.5 py-1 text-[10px] font-medium text-white backdrop-blur-sm"
+                className="absolute bottom-2.5 left-2 z-20 rounded-full bg-black/70 px-2.5 py-1 text-[10px] font-medium text-white backdrop-blur-sm"
               >
                 Unmute
               </button>
             )}
+
+            {/* Flush bottom red progress bar */}
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[3px] bg-white/25">
+              <div
+                className="h-full bg-[#ff0000] transition-[width] duration-200 ease-linear"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
           </>
         )}
       </div>
