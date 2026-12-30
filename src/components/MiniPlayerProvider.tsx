@@ -13,6 +13,11 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 
 const AUTOPLAY_STORAGE_KEY = "santube_autoplay";
+const AUDIO_MODE_STORAGE_KEY = "santube_audio_mode";
+const AUDIO_SERVER_URL = (
+  process.env.NEXT_PUBLIC_AUDIO_SERVER_URL || ""
+).replace(/\/+$/, "");
+const AUDIO_SERVER_CONFIGURED = Boolean(AUDIO_SERVER_URL);
 
 interface YTPlayerInstance {
   playVideo: () => void;
@@ -56,6 +61,10 @@ interface DocPipApi {
   requestWindow: (opts?: DocPipOptions) => Promise<Window>;
 }
 
+type NavigatorWithAudioSession = Navigator & {
+  audioSession?: { type: string };
+};
+
 declare global {
   interface Window {
     YT?: YTNamespace;
@@ -86,6 +95,8 @@ interface MiniPlayerContextValue {
   activeVideoId: string | null;
   mode: PlayerMode;
   autoplay: boolean;
+  audioMode: boolean;
+  audioServerConfigured: boolean;
   isMuted: boolean;
   supportsExternalPip: boolean;
   dockDragging: boolean;
@@ -94,6 +105,7 @@ interface MiniPlayerContextValue {
   updateActiveMeta: (meta: MiniPlayerVideo) => void;
   unregisterWatchSlot: (videoId: string) => void;
   toggleAutoplay: () => void;
+  toggleAudioMode: () => void;
   toggleMute: () => void;
   minimizeToCorner: () => void;
   toggleExternalPip: () => Promise<void>;
@@ -173,13 +185,71 @@ function buildEmbedUrl(videoId: string, startSec = 0, muted = false): string {
 }
 
 function isPlaceholderTitle(title?: string): boolean {
-  return !title || title === "Loading video…";
+  return !title || title === "Loading video...";
 }
 
 function isFallbackThumb(url?: string): boolean {
   return Boolean(
     url && /^https:\/\/i\.ytimg\.com\/vi\/[^/]+\/hqdefault\.jpg$/.test(url)
   );
+}
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function enablePlaybackAudioSession() {
+  if (typeof navigator === "undefined") return;
+  try {
+    const nav = navigator as NavigatorWithAudioSession;
+    if (nav.audioSession) {
+      nav.audioSession.type = "playback";
+    }
+  } catch {
+    // Ignore on browsers without AudioSession API
+  }
+}
+
+function clearMediaSession() {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+    return;
+  }
+  try {
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = "none";
+  } catch {
+    // Ignore
+  }
+}
+
+function updateMediaPositionState(audio: HTMLAudioElement | null) {
+  if (
+    !audio ||
+    typeof navigator === "undefined" ||
+    !("mediaSession" in navigator) ||
+    !navigator.mediaSession.setPositionState
+  ) {
+    return;
+  }
+  if (Number.isFinite(audio.duration) && audio.duration > 0) {
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: audio.duration,
+        playbackRate: audio.playbackRate || 1,
+        position: Math.min(audio.duration, Math.max(0, audio.currentTime)),
+      });
+    } catch {
+      // Ignore transient seek state errors
+    }
+  }
 }
 
 const CORNER_CLASSES: Record<Corner, string> = {
@@ -205,6 +275,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const [slotRect, setSlotRect] = useState<SlotRect | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState(false);
   const [autoplay, setAutoplay] = useState(true);
+  const [audioMode, setAudioMode] = useState(false);
+  const [audioAuthor, setAudioAuthor] = useState("");
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [audioTime, setAudioTime] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [isAudioBuffering, setIsAudioBuffering] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isEnded, setIsEnded] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -217,6 +293,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const playerHostRef = useRef<HTMLDivElement | null>(null);
   const iframeNodeRef = useRef<HTMLIFrameElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const watchSlotRef = useRef<HTMLDivElement | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
   const pipStartSecRef = useRef(0);
@@ -226,17 +303,30 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   const prewarmTimerRef = useRef<number | null>(null);
   const coverTimerRef = useRef<number | null>(null);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
+  const infoAbortRef = useRef<AbortController | null>(null);
+
   const shouldPopMiniRef = useRef(false);
   const userMutedRef = useRef(false);
   const autoMutedRef = useRef(false);
   const mountedVideoIdRef = useRef<string | null>(null);
+  const audioVideoIdRef = useRef<string | null>(null);
+  const audioAuthorRef = useRef("");
+  const audioHydratedRef = useRef(false);
+  const pendingAudioSeekRef = useRef<number | null>(null);
+  const pendingAudioSeekRetryRef = useRef(false);
+  const pendingIframeSeekRef = useRef(0);
   const playerReadyRef = useRef(false);
   const apiFailedRef = useRef(false);
 
   const videoRef = useRef<MiniPlayerVideo | null>(null);
   const modeRef = useRef<PlayerMode>("docked");
   const autoplayRef = useRef(true);
+  const audioModeRef = useRef(false);
   const isPlayingRef = useRef(false);
+
+  const loadAudioStreamRef = useRef<
+    (videoId: string, startSec: number, meta: MiniPlayerVideo) => void
+  >(() => {});
 
   const miniDragRef = useRef({
     active: false,
@@ -258,6 +348,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   }, [autoplay]);
 
   useEffect(() => {
+    audioModeRef.current = audioMode;
+  }, [audioMode]);
+
+  useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
 
@@ -275,9 +369,15 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       if (saved === "0" || saved === "false") {
         setAutoplay(false);
       }
+      const savedAudio = window.localStorage.getItem(AUDIO_MODE_STORAGE_KEY);
+      if (savedAudio === "1" || savedAudio === "true") {
+        audioModeRef.current = true;
+        setAudioMode(true);
+      }
     } catch {
       // Ignore storage errors
     }
+    audioHydratedRef.current = true;
 
     setSupportsExternalPip(
       typeof window.documentPictureInPicture?.requestWindow === "function"
@@ -288,8 +388,26 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         // Non-fatal; retries on video open
       });
     }, 600);
-
     return () => window.clearTimeout(timer);
+  }, []);
+
+  const getEffectiveAudioMode = useCallback((): boolean => {
+    if (audioModeRef.current) return true;
+    if (!audioHydratedRef.current && typeof window !== "undefined") {
+      try {
+        const saved = window.localStorage.getItem(AUDIO_MODE_STORAGE_KEY);
+        if (saved === "1" || saved === "true") {
+          audioModeRef.current = true;
+          audioHydratedRef.current = true;
+          setAudioMode(true);
+          return true;
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      audioHydratedRef.current = true;
+    }
+    return audioModeRef.current;
   }, []);
 
   const nextVideoId = video?.nextVideoId || null;
@@ -327,7 +445,438 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     [clearCoverTimer]
   );
 
+  const wireMediaSession = useCallback(
+    (meta: MiniPlayerVideo, artistOverride?: string) => {
+      if (typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+        return;
+      }
+      const thumb =
+        meta.thumbnailUrl ||
+        `https://i.ytimg.com/vi/${meta.videoId}/hqdefault.jpg`;
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: meta.title || meta.videoId,
+          artist: artistOverride ?? (audioAuthorRef.current || "SanTube"),
+          artwork: thumb
+            ? [{ src: thumb, sizes: "480x360", type: "image/jpeg" }]
+            : [],
+        });
+
+        navigator.mediaSession.setActionHandler("play", () => {
+          const audio = audioRef.current;
+          if (!audio || !audioModeRef.current) return;
+          enablePlaybackAudioSession();
+          audio.play().catch(() => {});
+        });
+
+        navigator.mediaSession.setActionHandler("pause", () => {
+          const audio = audioRef.current;
+          if (!audio || !audioModeRef.current) return;
+          audio.pause();
+        });
+
+        navigator.mediaSession.setActionHandler("seekbackward", (d) => {
+          const audio = audioRef.current;
+          if (!audio || !audioModeRef.current) return;
+          pendingAudioSeekRef.current = null;
+          audio.currentTime = Math.max(
+            0,
+            audio.currentTime - (d.seekOffset || 10)
+          );
+          updateMediaPositionState(audio);
+        });
+
+        navigator.mediaSession.setActionHandler("seekforward", (d) => {
+          const audio = audioRef.current;
+          if (!audio || !audioModeRef.current) return;
+          pendingAudioSeekRef.current = null;
+          const dur = Number.isFinite(audio.duration)
+            ? audio.duration
+            : audio.currentTime + 10;
+          audio.currentTime = Math.min(
+            dur,
+            audio.currentTime + (d.seekOffset || 10)
+          );
+          updateMediaPositionState(audio);
+        });
+
+        navigator.mediaSession.setActionHandler("seekto", (d) => {
+          const audio = audioRef.current;
+          if (!audio || !audioModeRef.current) return;
+          if (typeof d.seekTime === "number") {
+            pendingAudioSeekRef.current = null;
+            audio.currentTime = d.seekTime;
+            updateMediaPositionState(audio);
+          }
+        });
+
+        navigator.mediaSession.setActionHandler("nexttrack", () => {
+          const next = videoRef.current?.nextVideoId;
+          if (!next || !audioModeRef.current) return;
+          const nextMeta: MiniPlayerVideo = {
+            videoId: next,
+            title: videoRef.current?.nextVideoTitle || "Loading video...",
+            thumbnailUrl: `https://i.ytimg.com/vi/${next}/hqdefault.jpg`,
+          };
+          videoRef.current = nextMeta;
+          setVideo(nextMeta);
+          loadAudioStreamRef.current(next, 0, nextMeta);
+        });
+      } catch {
+        // Ignore if a handler isn't supported
+      }
+    },
+    []
+  );
+
+  const stopAudioElement = useCallback(() => {
+    if (infoAbortRef.current) {
+      infoAbortRef.current.abort();
+      infoAbortRef.current = null;
+    }
+    pendingAudioSeekRef.current = null;
+    pendingAudioSeekRetryRef.current = false;
+    audioVideoIdRef.current = null;
+    audioAuthorRef.current = "";
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      } catch {
+        // Ignore
+      }
+    }
+    setAudioAuthor("");
+    setAudioError(null);
+    setAudioTime(0);
+    setAudioDuration(0);
+    setIsAudioBuffering(false);
+    clearMediaSession();
+  }, []);
+
+  const loadAudioStream = useCallback(
+    (videoId: string, startSec: number, meta: MiniPlayerVideo) => {
+      try {
+        playerRef.current?.pauseVideo?.();
+      } catch {
+        // Ignore
+      }
+      clearCoverTimer();
+      setShowLoadingCover(false);
+      setIsMuted(false);
+
+      if (!AUDIO_SERVER_CONFIGURED) {
+        setAudioError(
+          "Set NEXT_PUBLIC_AUDIO_SERVER_URL in .env.local and restart Next.js."
+        );
+        setIsAudioBuffering(false);
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+        return;
+      }
+
+      const audio = audioRef.current;
+      if (!audio) return;
+
+      if (infoAbortRef.current) {
+        infoAbortRef.current.abort();
+        infoAbortRef.current = null;
+      }
+
+      const safeStart = startSec > 0 ? startSec : 0;
+
+      // Same track already attached — just resume (and seek if requested)
+      if (audioVideoIdRef.current === videoId && audio.getAttribute("src")) {
+        if (safeStart > 0) {
+          if (audio.readyState >= 1) {
+            try {
+              audio.currentTime = safeStart;
+              setAudioTime(safeStart);
+            } catch {
+              pendingAudioSeekRef.current = safeStart;
+            }
+          } else {
+            pendingAudioSeekRef.current = safeStart;
+          }
+        }
+        setAudioError(null);
+        setIsEnded(false);
+        enablePlaybackAudioSession();
+        wireMediaSession(meta);
+        audio.play().catch((err: unknown) => {
+          const name =
+            err && typeof err === "object" && "name" in err
+              ? String((err as { name?: unknown }).name)
+              : "";
+          if (name === "AbortError") return;
+          setIsAudioBuffering(false);
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          if (name !== "NotAllowedError") {
+            setAudioError("Could not start audio stream.");
+          }
+        });
+        return;
+      }
+
+      audioVideoIdRef.current = videoId;
+      audioAuthorRef.current = "";
+      setAudioAuthor("");
+      setAudioError(null);
+      setAudioTime(safeStart);
+      setAudioDuration(0);
+      setProgressPct(0);
+      setIsEnded(false);
+      setIsPlaying(false);
+      isPlayingRef.current = false;
+      setIsAudioBuffering(true);
+      pendingAudioSeekRef.current = safeStart > 0 ? safeStart : null;
+      pendingAudioSeekRetryRef.current = false;
+
+      enablePlaybackAudioSession();
+      wireMediaSession(meta, "SanTube");
+
+      audio.src = `${AUDIO_SERVER_URL}/audio/${encodeURIComponent(videoId)}`;
+      audio.load();
+      audio.play().catch((err: unknown) => {
+        const name =
+          err && typeof err === "object" && "name" in err
+            ? String((err as { name?: unknown }).name)
+            : "";
+        if (name === "AbortError") return;
+        setIsAudioBuffering(false);
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+        if (name !== "NotAllowedError") {
+          setAudioError("Could not start audio stream.");
+        }
+      });
+
+      const controller = new AbortController();
+      infoAbortRef.current = controller;
+      fetch(`${AUDIO_SERVER_URL}/info/${encodeURIComponent(videoId)}`, {
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            info: {
+              title?: string;
+              author?: string;
+              thumbnail?: string;
+              duration?: number;
+            } | null
+          ) => {
+            if (!info || controller.signal.aborted) return;
+            if (
+              !audioModeRef.current ||
+              videoRef.current?.videoId !== videoId
+            ) {
+              return;
+            }
+            const author = typeof info.author === "string" ? info.author : "";
+            if (author) {
+              audioAuthorRef.current = author;
+              setAudioAuthor(author);
+            }
+            if (
+              typeof info.duration === "number" &&
+              info.duration > 0 &&
+              !Number.isFinite(audio.duration)
+            ) {
+              setAudioDuration(info.duration);
+            }
+            const currentMeta = videoRef.current || meta;
+            const mergedMeta: MiniPlayerVideo = {
+              ...currentMeta,
+              title:
+                isPlaceholderTitle(currentMeta.title) && info.title
+                  ? info.title
+                  : currentMeta.title,
+              thumbnailUrl: currentMeta.thumbnailUrl || info.thumbnail,
+            };
+            wireMediaSession(mergedMeta, author || "SanTube");
+          }
+        )
+        .catch(() => {
+          // Non-fatal; playback already uses /audio/:videoId
+        });
+    },
+    [clearCoverTimer, wireMediaSession]
+  );
+
+  useEffect(() => {
+    loadAudioStreamRef.current = loadAudioStream;
+  }, [loadAudioStream]);
+
+  // Persistent <audio> event wiring
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const applyPendingSeek = () => {
+      if (pendingAudioSeekRef.current === null) return false;
+      const target = pendingAudioSeekRef.current;
+      try {
+        const clamped = Number.isFinite(audio.duration)
+          ? Math.min(target, Math.max(0, audio.duration - 0.5))
+          : target;
+        audio.currentTime = clamped;
+        setAudioTime(audio.currentTime);
+        if (audio.currentTime < 1 && target > 2 && !pendingAudioSeekRetryRef.current) {
+          pendingAudioSeekRetryRef.current = true;
+          return false;
+        }
+        pendingAudioSeekRef.current = null;
+        pendingAudioSeekRetryRef.current = false;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        setAudioDuration(audio.duration);
+      }
+      applyPendingSeek();
+      updateMediaPositionState(audio);
+    };
+
+    const onCanPlay = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      setIsAudioBuffering(false);
+      if (pendingAudioSeekRef.current !== null && pendingAudioSeekRetryRef.current) {
+        applyPendingSeek();
+      }
+    };
+
+    const onWaiting = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      setIsAudioBuffering(true);
+    };
+
+    const onPlaying = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      setIsEnded(false);
+      setIsAudioBuffering(false);
+      setAudioError(null);
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "playing";
+        } catch {
+          // Ignore
+        }
+      }
+      updateMediaPositionState(audio);
+    };
+
+    const onPause = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      if (audio.ended) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsAudioBuffering(false);
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "paused";
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const onTimeUpdate = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      setAudioTime(cur);
+      if (dur > 0) {
+        setAudioDuration(dur);
+        setProgressPct(Math.min(100, Math.max(0, (cur / dur) * 100)));
+      }
+      updateMediaPositionState(audio);
+    };
+
+    const onEnded = () => {
+      if (!audio.getAttribute("src") || !audioModeRef.current) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsEnded(true);
+      setIsAudioBuffering(false);
+      setProgressPct(100);
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "paused";
+        } catch {
+          // Ignore
+        }
+      }
+
+      const nextId = videoRef.current?.nextVideoId;
+      if (autoplayRef.current && nextId) {
+        if (document.hidden || modeRef.current !== "docked") {
+          const nextMeta: MiniPlayerVideo = {
+            videoId: nextId,
+            title: videoRef.current?.nextVideoTitle || "Loading video...",
+            thumbnailUrl: `https://i.ytimg.com/vi/${nextId}/hqdefault.jpg`,
+          };
+          videoRef.current = nextMeta;
+          setVideo(nextMeta);
+          loadAudioStreamRef.current(nextId, 0, nextMeta);
+        } else {
+          setCountdown(3);
+        }
+      }
+    };
+
+    const onError = () => {
+      if (!audio.getAttribute("src") || !audioVideoIdRef.current) return;
+      if (!audioModeRef.current) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsAudioBuffering(false);
+      setAudioError("Audio playback failed (check server logs or video ID).");
+    };
+
+    audio.addEventListener("loadedmetadata", onLoadedMetadata);
+    audio.addEventListener("canplay", onCanPlay);
+    audio.addEventListener("waiting", onWaiting);
+    audio.addEventListener("playing", onPlaying);
+    audio.addEventListener("pause", onPause);
+    audio.addEventListener("timeupdate", onTimeUpdate);
+    audio.addEventListener("ended", onEnded);
+    audio.addEventListener("error", onError);
+
+    return () => {
+      audio.removeEventListener("loadedmetadata", onLoadedMetadata);
+      audio.removeEventListener("canplay", onCanPlay);
+      audio.removeEventListener("waiting", onWaiting);
+      audio.removeEventListener("playing", onPlaying);
+      audio.removeEventListener("pause", onPause);
+      audio.removeEventListener("timeupdate", onTimeUpdate);
+      audio.removeEventListener("ended", onEnded);
+      audio.removeEventListener("error", onError);
+    };
+  }, []);
+
   const syncProgress = useCallback(() => {
+    if (audioModeRef.current) {
+      const audio = audioRef.current;
+      if (!audio) return;
+      const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      if (dur > 0) {
+        setProgressPct(Math.min(100, Math.max(0, (cur / dur) * 100)));
+      }
+      return;
+    }
+
     const player = playerRef.current;
     if (!player) return;
     try {
@@ -402,14 +951,12 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-
     const next: SlotRect = {
       top: Math.round(rect.top + window.scrollY),
       left: Math.round(rect.left + window.scrollX),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
-
     setSlotRect((prev) => {
       if (
         prev &&
@@ -480,6 +1027,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const resumeSec = pipStartSecRef.current + Math.max(0, elapsedSec);
     pipOpenedAtRef.current = 0;
 
+    if (audioModeRef.current && videoRef.current) {
+      loadAudioStream(videoRef.current.videoId, resumeSec, videoRef.current);
+      return;
+    }
+
     if (playerRef.current) {
       try {
         if (resumeSec > 0 && typeof playerRef.current.seekTo === "function") {
@@ -491,7 +1043,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         // Ignore if player is still settling
       }
     }
-  }, [ensureUnmuted]);
+  }, [ensureUnmuted, loadAudioStream]);
 
   const closeExternalPipWindow = useCallback(() => {
     const win = pipWindowRef.current;
@@ -510,6 +1062,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     closeExternalPipWindow();
     clearPrewarmTimer();
     clearCoverTimer();
+    stopAudioElement();
     try {
       playerRef.current?.pauseVideo?.();
     } catch {
@@ -532,6 +1085,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     closeExternalPipWindow,
     clearPrewarmTimer,
     clearCoverTimer,
+    stopAudioElement,
     disconnectObservers,
   ]);
 
@@ -549,9 +1103,17 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         pendingUnregisterTimerRef.current = null;
       }
 
+      const useAudio = getEffectiveAudioMode();
       const current = videoRef.current;
 
       if (current?.videoId === meta.videoId) {
+        if (useAudio) {
+          const audio = audioRef.current;
+          if (!audio || !audio.getAttribute("src") || audio.paused || audio.ended) {
+            loadAudioStream(meta.videoId, 0, current);
+          }
+          return;
+        }
         if (playerReadyRef.current && playerRef.current) {
           try {
             const state = playerRef.current.getPlayerState();
@@ -589,18 +1151,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       };
 
       videoRef.current = nextMeta;
-      setHasMountedPlayer(true);
       setVideo(nextMeta);
       setIsPlaying(false);
       setIsEnded(false);
       setProgressPct(0);
       setCountdown(null);
-      setShowLoadingCover(true);
-      scheduleCoverHide(COVER_SAFETY_MS);
-
-      if (iframeNodeRef.current) {
-        iframeNodeRef.current.title = nextMeta.title;
-      }
 
       if (window.location.pathname !== "/watch") {
         prewarmTimerRef.current = window.setTimeout(() => {
@@ -613,6 +1168,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             closePlayer();
           }
         }, PREWARM_TIMEOUT_MS);
+      }
+
+      if (useAudio) {
+        loadAudioStream(meta.videoId, 0, nextMeta);
+        return;
+      }
+
+      setHasMountedPlayer(true);
+      setShowLoadingCover(true);
+      scheduleCoverHide(COVER_SAFETY_MS);
+
+      if (iframeNodeRef.current) {
+        iframeNodeRef.current.title = nextMeta.title;
       }
 
       const player = playerRef.current;
@@ -631,14 +1199,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
           player.playVideo();
           return;
         } catch {
-          // Fall through to Effect 2 / iframe src swap
+          // Fall through to Effect / iframe src swap
         }
       }
 
       if (mountedVideoIdRef.current) {
         mountedVideoIdRef.current = meta.videoId;
       }
-
       if (apiFailedRef.current && iframeNodeRef.current) {
         iframeNodeRef.current.src = buildEmbedUrl(
           meta.videoId,
@@ -652,6 +1219,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       closeExternalPipWindow,
       closePlayer,
       ensureUnmuted,
+      getEffectiveAudioMode,
+      loadAudioStream,
       scheduleCoverHide,
     ]
   );
@@ -669,33 +1238,41 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         window.clearTimeout(pendingUnregisterTimerRef.current);
         pendingUnregisterTimerRef.current = null;
       }
-
       clearPrewarmTimer();
       watchSlotRef.current = el;
       attachSlotObservers(el);
 
+      const useAudio = getEffectiveAudioMode();
       const current = videoRef.current;
       const isSameVideo = current?.videoId === meta.videoId;
       const alreadySwitchedInGesture =
         Boolean(current) &&
         !isSameVideo &&
-        mountedVideoIdRef.current === meta.videoId;
+        (useAudio
+          ? audioVideoIdRef.current === meta.videoId
+          : mountedVideoIdRef.current === meta.videoId);
 
       if (!isSameVideo && !alreadySwitchedInGesture) {
         if (pipWindowRef.current && !pipWindowRef.current.closed) {
           closeExternalPipWindow();
+          pipOpenedAtRef.current = 0;
         }
-        pipOpenedAtRef.current = 0;
         videoRef.current = meta;
-        setHasMountedPlayer(true);
         setCountdown(null);
         setIsPlaying(false);
         setIsEnded(false);
         setProgressPct(0);
-        setShowLoadingCover(true);
-        scheduleCoverHide(COVER_SAFETY_MS);
         setVideo(meta);
         setMode("docked");
+
+        if (useAudio) {
+          loadAudioStream(meta.videoId, 0, meta);
+          return;
+        }
+
+        setHasMountedPlayer(true);
+        setShowLoadingCover(true);
+        scheduleCoverHide(COVER_SAFETY_MS);
 
         const player = playerRef.current;
         if (playerReadyRef.current && player) {
@@ -753,62 +1330,65 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       attachSlotObservers,
       clearPrewarmTimer,
       closeExternalPipWindow,
+      getEffectiveAudioMode,
+      loadAudioStream,
       scheduleCoverHide,
     ]
   );
 
-  const updateActiveMeta = useCallback((meta: MiniPlayerVideo) => {
-    setVideo((prev) => {
-      if (!prev || prev.videoId !== meta.videoId) return prev;
-      const mergedTitle =
-        isPlaceholderTitle(meta.title) && !isPlaceholderTitle(prev.title)
-          ? prev.title
-          : meta.title;
-      const mergedThumb =
-        prev.thumbnailUrl && isFallbackThumb(meta.thumbnailUrl)
-          ? prev.thumbnailUrl
-          : meta.thumbnailUrl || prev.thumbnailUrl;
-      if (
-        prev.title === mergedTitle &&
-        prev.thumbnailUrl === mergedThumb &&
-        prev.nextVideoId === meta.nextVideoId &&
-        prev.nextVideoTitle === meta.nextVideoTitle
-      ) {
-        return prev;
-      }
-      const nextMeta: MiniPlayerVideo = {
-        ...prev,
-        title: mergedTitle,
-        thumbnailUrl: mergedThumb,
-        nextVideoId: meta.nextVideoId,
-        nextVideoTitle: meta.nextVideoTitle,
-      };
-      videoRef.current = nextMeta;
-      return nextMeta;
-    });
-  }, []);
+  const updateActiveMeta = useCallback(
+    (meta: MiniPlayerVideo) => {
+      setVideo((prev) => {
+        if (!prev || prev.videoId !== meta.videoId) return prev;
+        const mergedTitle =
+          isPlaceholderTitle(meta.title) && !isPlaceholderTitle(prev.title)
+            ? prev.title
+            : meta.title;
+        const mergedThumb =
+          prev.thumbnailUrl && isFallbackThumb(meta.thumbnailUrl)
+            ? prev.thumbnailUrl
+            : meta.thumbnailUrl || prev.thumbnailUrl;
+        if (
+          prev.title === mergedTitle &&
+          prev.thumbnailUrl === mergedThumb &&
+          prev.nextVideoId === meta.nextVideoId &&
+          prev.nextVideoTitle === meta.nextVideoTitle
+        ) {
+          return prev;
+        }
+        const nextMeta: MiniPlayerVideo = {
+          ...prev,
+          title: mergedTitle,
+          thumbnailUrl: mergedThumb,
+          nextVideoId: meta.nextVideoId,
+          nextVideoTitle: meta.nextVideoTitle,
+        };
+        videoRef.current = nextMeta;
+        if (audioModeRef.current && audioVideoIdRef.current === meta.videoId) {
+          wireMediaSession(nextMeta);
+        }
+        return nextMeta;
+      });
+    },
+    [wireMediaSession]
+  );
 
   const unregisterWatchSlot = useCallback(
     (videoId: string) => {
       if (pendingUnregisterTimerRef.current !== null) {
         window.clearTimeout(pendingUnregisterTimerRef.current);
       }
-
       pendingUnregisterTimerRef.current = window.setTimeout(() => {
         pendingUnregisterTimerRef.current = null;
         if (videoRef.current?.videoId !== videoId) return;
         if (window.location.pathname === "/watch") return;
-
         disconnectObservers();
         watchSlotRef.current = null;
-
         if (pipWindowRef.current && !pipWindowRef.current.closed) {
           setMode("external");
           return;
         }
-
         if (modeRef.current === "mini") return;
-
         if (isPlayingRef.current) {
           shouldPopMiniRef.current = true;
           setCountdown(null);
@@ -825,9 +1405,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const host = playerHostRef.current;
     if (!host || !hasMountedPlayer) return;
-
     const startVideoId = videoRef.current?.videoId;
     if (!startVideoId) return;
+
+    const initialSeek = pendingIframeSeekRef.current;
+    pendingIframeSeekRef.current = 0;
 
     const startMuted = isTouchMobile();
     autoMutedRef.current = startMuted;
@@ -842,7 +1424,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
     const iframe = document.createElement("iframe");
     iframe.id = "santube-persistent-player";
-    iframe.src = buildEmbedUrl(startVideoId, 0, startMuted);
+    iframe.src = buildEmbedUrl(startVideoId, initialSeek, startMuted);
     iframe.title = videoRef.current?.title || "SanTube player";
     iframe.allow =
       "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen; web-share";
@@ -850,7 +1432,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     iframe.allowFullscreen = true;
     iframe.loading = "eager";
     iframe.className = "h-full w-full border-0";
-
     iframeNodeRef.current = iframe;
     host.innerHTML = "";
     host.appendChild(iframe);
@@ -858,15 +1439,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     loadYouTubeIframeApi()
       .then((YT) => {
         if (cancelled || !playerHostRef.current) return;
-
         const player = new YT.Player(iframe, {
           events: {
             onReady: (event) => {
               if (cancelled) return;
               playerReadyRef.current = true;
-
               const desiredId = videoRef.current?.videoId;
-              if (!desiredId) {
+              if (!desiredId || audioModeRef.current) {
                 try {
                   event.target.pauseVideo();
                 } catch {
@@ -874,13 +1453,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                 }
                 return;
               }
-
               try {
                 if (desiredId !== startVideoId) {
                   mountedVideoIdRef.current = desiredId;
                   event.target.loadVideoById?.(desiredId, 0);
                 }
-
                 if (startMuted || userMutedRef.current) {
                   event.target.mute();
                   setIsMuted(true);
@@ -889,7 +1466,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                   event.target.setVolume(100);
                   setIsMuted(false);
                 }
-
                 const state = event.target.getPlayerState();
                 if (state === 1) {
                   isPlayingRef.current = true;
@@ -900,7 +1476,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                   syncProgress();
                   return;
                 }
-
                 if (state !== 3) {
                   event.target.playVideo();
                   // If Low Power Mode or Safari still blocks autoplay, drop cover
@@ -912,15 +1487,14 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               }
             },
             onStateChange: (event) => {
-              if (cancelled || !videoRef.current) return;
-
+              if (cancelled || !videoRef.current || audioModeRef.current) return;
               if (event.data === 1) {
                 isPlayingRef.current = true;
                 setIsPlaying(true);
                 setIsEnded(false);
                 setShowLoadingCover(false);
                 clearCoverTimer();
-                // Do NOT call unMute() here—unmuting outside a tap makes iOS pause again.
+                // Do NOT call unMute() here — unmuting outside a tap makes iOS pause again.
                 syncProgress();
               } else if (event.data === 2) {
                 isPlayingRef.current = false;
@@ -955,7 +1529,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
             },
           },
         });
-
         playerRef.current = player;
       })
       .catch(() => {
@@ -985,6 +1558,16 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   // Fallback warm switch when video changes outside a VideoCard tap
   useEffect(() => {
     if (!activeVideoId) return;
+
+    if (audioModeRef.current) {
+      if (audioVideoIdRef.current === activeVideoId) return;
+      const meta = videoRef.current;
+      if (meta) {
+        loadAudioStream(activeVideoId, 0, meta);
+      }
+      return;
+    }
+
     if (
       !mountedVideoIdRef.current ||
       mountedVideoIdRef.current === activeVideoId
@@ -1027,7 +1610,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       setShowLoadingCover(false);
       clearCoverTimer();
     }
-  }, [activeVideoId, clearCoverTimer, ensureUnmuted, scheduleCoverHide]);
+  }, [
+    activeVideoId,
+    clearCoverTimer,
+    ensureUnmuted,
+    loadAudioStream,
+    scheduleCoverHide,
+  ]);
 
   const switchVideoInGesture = useCallback(
     (meta: MiniPlayerVideo) => {
@@ -1044,22 +1633,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       setCountdown(null);
       return;
     }
-
     if (countdown <= 0) {
       const nextTitle = video?.nextVideoTitle;
       setCountdown(null);
       switchVideoInGesture({
         videoId: nextId,
-        title: nextTitle || "Loading video…",
+        title: nextTitle || "Loading video...",
         thumbnailUrl: `https://i.ytimg.com/vi/${nextId}/hqdefault.jpg`,
       });
       return;
     }
-
     const timer = window.setTimeout(() => {
       setCountdown((prev) => (prev === null ? null : prev - 1));
     }, 1000);
-
     return () => window.clearTimeout(timer);
   }, [
     countdown,
@@ -1083,7 +1669,101 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const toggleAudioMode = useCallback(() => {
+    const next = !audioModeRef.current;
+    audioHydratedRef.current = true;
+    audioModeRef.current = next;
+    setAudioMode(next);
+    setCountdown(null);
+    try {
+      window.localStorage.setItem(AUDIO_MODE_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+
+    const current = videoRef.current;
+    if (!current) return;
+
+    if (next) {
+      let resumeSec = 0;
+      if (pipWindowRef.current && !pipWindowRef.current.closed) {
+        const elapsedSec =
+          pipOpenedAtRef.current > 0
+            ? Math.floor((Date.now() - pipOpenedAtRef.current) / 1000)
+            : 0;
+        resumeSec = pipStartSecRef.current + Math.max(0, elapsedSec);
+        closeExternalPipWindow();
+        pipOpenedAtRef.current = 0;
+        setMode(watchSlotRef.current ? "docked" : "mini");
+      } else {
+        try {
+          resumeSec = Math.floor(playerRef.current?.getCurrentTime?.() || 0);
+        } catch {
+          resumeSec = 0;
+        }
+      }
+      try {
+        playerRef.current?.pauseVideo?.();
+      } catch {
+        // Ignore
+      }
+      loadAudioStream(current.videoId, resumeSec, current);
+    } else {
+      const resumeSec = Math.floor(audioRef.current?.currentTime || 0);
+      stopAudioElement();
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsEnded(false);
+      setProgressPct(0);
+
+      if (!hasMountedPlayer) {
+        pendingIframeSeekRef.current = resumeSec;
+        setHasMountedPlayer(true);
+        return;
+      }
+
+      const player = playerRef.current;
+      if (playerReadyRef.current && player) {
+        try {
+          if (userMutedRef.current || autoMutedRef.current) {
+            player.mute();
+            setIsMuted(true);
+          } else {
+            player.unMute();
+            player.setVolume(100);
+            setIsMuted(false);
+          }
+          if (mountedVideoIdRef.current === current.videoId) {
+            if (resumeSec > 0) player.seekTo?.(resumeSec, true);
+          } else {
+            mountedVideoIdRef.current = current.videoId;
+            player.loadVideoById?.(current.videoId, resumeSec);
+          }
+          player.playVideo();
+          return;
+        } catch {
+          // Fall through
+        }
+      }
+
+      if (apiFailedRef.current && iframeNodeRef.current) {
+        mountedVideoIdRef.current = current.videoId;
+        iframeNodeRef.current.src = buildEmbedUrl(
+          current.videoId,
+          resumeSec,
+          autoMutedRef.current || userMutedRef.current
+        );
+      }
+    }
+  }, [
+    closeExternalPipWindow,
+    hasMountedPlayer,
+    loadAudioStream,
+    stopAudioElement,
+  ]);
+
   const toggleMute = useCallback(() => {
+    if (audioModeRef.current) return;
     const player = playerRef.current;
     if (!player) return;
     try {
@@ -1115,14 +1795,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     if (!videoRef.current) return;
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closeExternalPipWindow();
+      pipOpenedAtRef.current = 0;
     }
-    pipOpenedAtRef.current = 0;
     disconnectObservers();
     watchSlotRef.current = null;
     shouldPopMiniRef.current = true;
     setCountdown(null);
     setMode("mini");
-
     if (window.location.pathname === "/watch") {
       if (lastNonWatchUrlRef.current) {
         router.back();
@@ -1134,8 +1813,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
 
   const toggleExternalPip = useCallback(async () => {
     const current = videoRef.current;
-    if (!current) return;
-
+    if (!current || audioModeRef.current) return;
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       closeExternalPipWindow();
       setMode(watchSlotRef.current ? "docked" : "mini");
@@ -1153,7 +1831,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       if (docPip.window && !docPip.window.closed) {
         docPip.window.close();
       }
-
       let startSec = 0;
       try {
         startSec = Math.floor(playerRef.current?.getCurrentTime?.() || 0);
@@ -1166,11 +1843,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         width: 480,
         height: 270,
       });
-
       pipWindowRef.current = pipWin;
       pipStartSecRef.current = startSec;
       pipOpenedAtRef.current = Date.now();
-
       pipWin.document.title = current.title || "SanTube PiP";
       pipWin.document.documentElement.style.height = "100%";
       pipWin.document.body.style.margin = "0";
@@ -1190,8 +1865,8 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       pipIframe.style.height = "100%";
       pipIframe.style.border = "0";
       pipIframe.style.display = "block";
-
       pipWin.document.body.appendChild(pipIframe);
+
       setCountdown(null);
       setMode("external");
 
@@ -1221,9 +1896,42 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
   ]);
 
   function handleTogglePlayOrReplay() {
+    if (audioModeRef.current) {
+      const audio = audioRef.current;
+      const current = videoRef.current;
+      if (!audio || !current) return;
+      if (!audio.getAttribute("src")) {
+        loadAudioStream(current.videoId, 0, current);
+        return;
+      }
+      if (audio.ended || isEnded) {
+        pendingAudioSeekRef.current = null;
+        audio.currentTime = 0;
+        setAudioTime(0);
+        setIsEnded(false);
+        setProgressPct(0);
+        enablePlaybackAudioSession();
+        audio.play().catch(() => {});
+        return;
+      }
+      if (!audio.paused) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        audio.pause();
+        syncProgress();
+      } else {
+        setIsEnded(false);
+        setAudioError(null);
+        enablePlaybackAudioSession();
+        audio.play().catch(() => {
+          setAudioError("Tap Play again or check your audio server.");
+        });
+      }
+      return;
+    }
+
     const player = playerRef.current;
     if (!player) return;
-
     try {
       let state = isPlayingRef.current ? 1 : 2;
       try {
@@ -1231,7 +1939,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       } catch {
         // Fallback to tracked state
       }
-
       if (state === 0 || isEnded) {
         ensureUnmuted(player);
         setIsEnded(false);
@@ -1240,7 +1947,6 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         player.playVideo();
         return;
       }
-
       if (state === 1 || state === 3) {
         isPlayingRef.current = false;
         setIsPlaying(false);
@@ -1254,6 +1960,25 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore
     }
+  }
+
+  function handleSeekAudio(seconds: number) {
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(seconds)) return;
+    pendingAudioSeekRef.current = null;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : audioDuration;
+    const clamped =
+      dur > 0 ? Math.min(dur, Math.max(0, seconds)) : Math.max(0, seconds);
+    try {
+      audio.currentTime = clamped;
+    } catch {
+      // Ignore
+    }
+    setAudioTime(clamped);
+    if (dur > 0) {
+      setProgressPct(Math.min(100, Math.max(0, (clamped / dur) * 100)));
+    }
+    updateMediaPositionState(audio);
   }
 
   function expandToWatch() {
@@ -1304,13 +2029,11 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
     const moved = miniDragRef.current.moved;
     miniDragRef.current.active = false;
     miniDragRef.current.moved = false;
-
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
     }
-
     const el = frameWrapperRef.current;
     if (!cancelled && moved && el) {
       const rect = el.getBoundingClientRect();
@@ -1324,12 +2047,10 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       setCorner(nextCorner);
       return;
     }
-
     if (el) {
       el.style.transform = "";
       el.style.transition = "";
     }
-
     if (!cancelled && !moved) {
       expandToWatch();
     }
@@ -1372,7 +2093,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         activeVideoId,
         mode,
         autoplay,
-        isMuted,
+        audioMode,
+        audioServerConfigured: AUDIO_SERVER_CONFIGURED,
+        isMuted: audioMode ? false : isMuted,
         supportsExternalPip,
         dockDragging: false,
         playVideoInGesture,
@@ -1380,6 +2103,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         updateActiveMeta,
         unregisterWatchSlot,
         toggleAutoplay,
+        toggleAudioMode,
         toggleMute,
         minimizeToCorner,
         toggleExternalPip,
@@ -1387,6 +2111,9 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
       }}
     >
       {children}
+
+      {/* Single persistent <audio> element for background playback */}
+      <audio ref={audioRef} playsInline preload="metadata" className="hidden" />
 
       {isDockedVisible && isMobileViewport && (
         <div
@@ -1400,10 +2127,146 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         style={wrapperStyle}
         className={wrapperClassName}
       >
-        <div ref={playerHostRef} className="h-full w-full" />
+        <div
+          ref={playerHostRef}
+          className={audioMode ? "hidden" : "h-full w-full"}
+        />
 
-        {/* Brief loading cover only until playback starts or autoplay needs a tap */}
-        {isDockedVisible && showLoadingCover && posterUrl && (
+        {/* Docked background audio UI */}
+        {isDockedVisible && audioMode && video && (
+          <div className="relative z-20 flex h-full w-full flex-col justify-between overflow-hidden bg-zinc-950 p-3 text-white sm:p-5">
+            {posterUrl && (
+              <img
+                src={posterUrl}
+                alt=""
+                aria-hidden="true"
+                referrerPolicy="no-referrer"
+                className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-30 blur-2xl"
+              />
+            )}
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/60" />
+
+            {/* Top artwork & meta */}
+            <div className="relative z-10 flex items-center gap-3">
+              {posterUrl && (
+                <img
+                  src={posterUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="h-12 w-16 shrink-0 rounded-lg object-cover ring-1 ring-white/15 sm:h-16 sm:w-24"
+                />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold text-white sm:text-base">
+                  {video.title}
+                </p>
+                <p className="truncate text-xs text-zinc-300">
+                  {audioAuthor || "Background audio"}
+                </p>
+              </div>
+            </div>
+
+            {/* Center controls */}
+            <div className="relative z-10 flex flex-col items-center gap-1.5">
+              <div className="flex items-center gap-5">
+                <button
+                  type="button"
+                  onClick={() => handleSeekAudio(audioTime - 10)}
+                  aria-label="Back 10 seconds"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur transition hover:bg-white/20 active:scale-90"
+                >
+                  <span className="text-[11px] font-semibold">-10</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTogglePlayOrReplay}
+                  aria-label={
+                    isEnded
+                      ? "Replay audio"
+                      : isPlaying
+                        ? "Pause audio"
+                        : "Play audio"
+                  }
+                  className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-black shadow-lg transition hover:bg-zinc-200 active:scale-95 sm:h-14 sm:w-14"
+                >
+                  {isAudioBuffering ? (
+                    <span className="h-5 w-5 animate-spin rounded-full border-2 border-black/25 border-t-black" />
+                  ) : isEnded ? (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-5 w-5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                      <path d="M3 3v5h5" />
+                    </svg>
+                  ) : isPlaying ? (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-5 w-5"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <rect x="6.5" y="5" width="4" height="14" rx="1" />
+                      <rect x="13.5" y="5" width="4" height="14" rx="1" />
+                    </svg>
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-5 w-5 translate-x-[1px]"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path d="M8 5.5v13l10.5-6.5L8 5.5z" />
+                    </svg>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeekAudio(audioTime + 10)}
+                  aria-label="Forward 10 seconds"
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur transition hover:bg-white/20 active:scale-90"
+                >
+                  <span className="text-[11px] font-semibold">+10</span>
+                </button>
+              </div>
+              {audioError && (
+                <p className="max-w-full truncate text-xs text-red-300">
+                  {audioError}
+                </p>
+              )}
+            </div>
+
+            {/* Bottom scrubber */}
+            <div className="relative z-10 flex items-center gap-2.5">
+              <span className="w-10 text-right text-[11px] tabular-nums text-zinc-300">
+                {formatTime(audioTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={audioDuration > 0 ? audioDuration : 1}
+                step={0.1}
+                value={audioDuration > 0 ? Math.min(audioTime, audioDuration) : 0}
+                onChange={(e) => handleSeekAudio(Number(e.target.value))}
+                disabled={audioDuration <= 0}
+                aria-label="Seek audio"
+                className="h-1 flex-1 cursor-pointer accent-[#ff0000] disabled:opacity-40"
+              />
+              <span className="w-10 text-[11px] tabular-nums text-zinc-300">
+                {formatTime(audioDuration)}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Brief loading cover only until video playback starts or autoplay needs a tap */}
+        {isDockedVisible && !audioMode && showLoadingCover && posterUrl && (
           <div className="pointer-events-none absolute inset-0 z-10">
             <img
               src={posterUrl}
@@ -1440,7 +2303,7 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
                   if (id) {
                     switchVideoInGesture({
                       videoId: id,
-                      title: title || "Loading video…",
+                      title: title || "Loading video...",
                       thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
                     });
                   }
@@ -1463,6 +2326,19 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
         {/* Mini-player controls */}
         {isMiniVisible && (
           <>
+            {audioMode && posterUrl && (
+              <div className="pointer-events-none absolute inset-0 z-0">
+                <img
+                  src={posterUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  aria-hidden="true"
+                  className="h-full w-full object-cover"
+                />
+                <div className="absolute inset-0 bg-black/30" />
+              </div>
+            )}
+
             <div
               role="button"
               tabIndex={0}
@@ -1555,7 +2431,13 @@ export function MiniPlayerProvider({ children }: { children: ReactNode }) {
               </svg>
             </button>
 
-            {isMuted && (
+            {audioMode && (
+              <span className="pointer-events-none absolute bottom-2.5 left-2 z-20 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                Audio
+              </span>
+            )}
+
+            {!audioMode && isMuted && (
               <button
                 type="button"
                 onPointerDown={(e) => e.stopPropagation()}
