@@ -23,7 +23,6 @@ export function WatchPlayer({
     activeVideoId,
     mode,
     autoplay,
-    audioMode,
     isMuted,
     supportsExternalPip,
     dockDragging,
@@ -31,7 +30,6 @@ export function WatchPlayer({
     updateActiveMeta,
     unregisterWatchSlot,
     toggleAutoplay,
-    toggleAudioMode,
     toggleMute,
     minimizeToCorner,
     toggleExternalPip,
@@ -102,7 +100,7 @@ export function WatchPlayer({
           />
         )}
 
-        {/* Reserved 16:9 slot where MiniPlayerProvider positions the live iframe or audio UI */}
+        {/* Reserved 16:9 slot where MiniPlayerProvider positions the live iframe */}
         <div
           ref={slotRef}
           className="relative aspect-video w-full overflow-hidden bg-black sm:rounded-xl"
@@ -131,7 +129,7 @@ export function WatchPlayer({
       {/* Controls cleanly below the player so nothing collides with YouTube's UI */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2.5 sm:px-0">
         <div className="flex items-center gap-2">
-          {isCurrent && !audioMode && isMuted && (
+          {isCurrent && isMuted && (
             <button
               type="button"
               onClick={toggleMute}
@@ -175,7 +173,7 @@ export function WatchPlayer({
             <span>Mini</span>
           </button>
 
-          {supportsExternalPip && !audioMode && (
+          {supportsExternalPip && (
             <button
               type="button"
               onClick={toggleExternalPip}
@@ -212,27 +210,6 @@ export function WatchPlayer({
           <button
             type="button"
             role="switch"
-            aria-checked={audioMode}
-            onClick={toggleAudioMode}
-            className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95"
-          >
-            <span>Audio</span>
-            <span
-              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
-                audioMode ? "bg-[#ff0000]" : "bg-white/25"
-              }`}
-            >
-              <span
-                className={`inline-block h-3 w-3 rounded-full bg-white shadow transition-transform ${
-                  audioMode ? "translate-x-3.5" : "translate-x-0.5"
-                }`}
-              />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="switch"
             aria-checked={autoplay}
             onClick={toggleAutoplay}
             className="flex items-center gap-1.5 rounded-full bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-95"
@@ -262,7 +239,7 @@ export function WatchPlayer({
         </div>
       </div>
 
-      {embedHintBlocked && !audioMode && (
+      {embedHintBlocked && (
         <p className="px-3 pt-2 text-xs text-[#aaaaaa] sm:px-0">
           YouTube may restrict embedding for this video if the uploader disabled
           embeds.
